@@ -76,12 +76,18 @@ impl Config {
         }
     }
 
-    /// Where `init` writes and `load` looks first:
-    /// `$ORCON_CONFIG`, else `~/.orcon/config.json`.
+    /// Where `init` writes and `load` looks first: `$ORCON_CONFIG`, else
+    /// `$ORCON_HOME/config.json`, else `~/.orcon/config.json`.
+    /// (`ORCON_HOME` also carries the memory bank — see `memory::home_dir`.)
     pub fn default_path() -> PathBuf {
         if let Ok(p) = std::env::var("ORCON_CONFIG") {
             if !p.trim().is_empty() {
                 return PathBuf::from(p);
+            }
+        }
+        if let Ok(p) = std::env::var("ORCON_HOME") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p).join("config.json");
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());

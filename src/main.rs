@@ -12,6 +12,7 @@
 mod config;
 mod doctor;
 mod http;
+mod memory;
 mod rig;
 mod server;
 
@@ -29,9 +30,13 @@ USAGE:
   orcon doctor [--tools-dir DIR]    rig health + legacy ~/tools audit (exit 1 on any FAIL)
   orcon models [--endpoint NAME]    list models across reachable endpoints
   orcon status                      compact endpoint + model summary
-  orcon chat [-m MODEL] [--endpoint NAME] [PROMPT...]
+  orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [PROMPT...]
                                     one-shot if PROMPT given, else interactive REPL
                                     REPL commands: /help /models /model [NAME] /system [TEXT] /clear /exit
+                                    --session NAME persists chat history in the memory bank across restarts
+  orcon remember <TEXT...>          append a fact to the portable memory bank (~/.orcon/memory)
+  orcon recall [QUERY...]           search the memory bank (no query: most recent facts)
+  orcon sessions                    list saved chat sessions in the memory bank
   orcon serve [--host H] [--port N] admin dashboard + API (default 127.0.0.1:8788)
 
 ENV:
@@ -40,6 +45,8 @@ ENV:
   ORCON_TOOLS_DIR       legacy tools dir for doctor audit (default ~/tools)
   ORCON_HOST/ORCON_PORT serve bind overrides
   ORCON_TOKEN           token required for serve (x-orcon-token header); required to bind non-loopback
+  ORCON_HOME            home for config + memory bank (default ~/.orcon); point it at a
+                        portable folder to carry sessions and facts between rigs
 
 Config files name env vars for API keys — secret values are never stored or printed.
 ";
@@ -48,6 +55,7 @@ struct Args {
     command: String,
     model: Option<String>,
     endpoint: Option<String>,
+    session: Option<String>,
     host: Option<String>,
     port: Option<u16>,
     tools_dir: Option<PathBuf>,
@@ -61,6 +69,7 @@ fn parse_args() -> Args {
         command: argv.first().cloned().unwrap_or_default(),
         model: None,
         endpoint: None,
+        session: None,
         host: None,
         port: None,
         tools_dir: None,
@@ -77,6 +86,7 @@ fn parse_args() -> Args {
         match a.as_str() {
             "-m" | "--model" => args.model = value(&mut i),
             "--endpoint" => args.endpoint = value(&mut i),
+            "--session" => args.session = value(&mut i),
             "--host" => args.host = value(&mut i),
             "--port" => args.port = value(&mut i).and_then(|v| v.parse().ok()),
             "--tools-dir" => args.tools_dir = value(&mut i).map(PathBuf::from),
@@ -308,12 +318,47 @@ fn cmd_models(args: &Args) -> i32 {
 fn cmd_chat(args: &Args) -> i32 {
     let (cfg, _used) = Config::load();
     let rig = Rig { cfg: &cfg };
+    let bank = memory::Bank::new();
+    let mut history: Vec<ChatMsg> = Vec::new();
+    if let Some(name) = &args.session {
+        if let Err(e) = bank.session_path(name) {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        match bank.load_session(name) {
+            Ok(Some(msgs)) => {
+                eprintln!(
+                    "(resumed session {name}: {} messages from memory bank)",
+                    msgs.len()
+                );
+                history = msgs;
+            }
+            Ok(None) => {
+                eprintln!("(new session {name} — history will persist in the memory bank)");
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+    let persist = |msgs: &[ChatMsg]| {
+        if let Some(name) = &args.session {
+            if let Err(e) = bank.save_session(name, msgs) {
+                eprintln!("warning: could not persist session: {e}");
+            }
+        }
+    };
 
     if !args.positionals.is_empty() {
         let prompt = args.positionals.join(" ");
-        let messages = vec![ChatMsg::user(prompt)];
+        let mut messages = history.clone();
+        messages.push(ChatMsg::user(prompt.clone()));
         return match rig.chat(args.endpoint.as_deref(), args.model.as_deref(), &messages) {
             Ok((_ep, _model, reply)) => {
+                history.push(ChatMsg::user(prompt));
+                history.push(ChatMsg::assistant(reply.clone()));
+                persist(&history);
                 println!("{reply}");
                 0
             }
@@ -327,7 +372,6 @@ fn cmd_chat(args: &Args) -> i32 {
     // REPL over stdin (works interactively and piped).
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
-    let mut history: Vec<ChatMsg> = Vec::new();
     let mut system_prompt: Option<String> = None;
     let mut model_override: Option<String> = args.model.clone();
 
@@ -348,6 +392,7 @@ fn cmd_chat(args: &Args) -> i32 {
             }
             "/clear" => {
                 history.clear();
+                persist(&history);
                 println!("(history cleared)");
                 continue;
             }
@@ -396,12 +441,72 @@ fn cmd_chat(args: &Args) -> i32 {
             Ok((_ep, _model, reply)) => {
                 println!("{reply}");
                 history.push(ChatMsg::assistant(reply));
+                persist(&history);
             }
             Err(e) => {
                 eprintln!("error: {e}");
                 history.pop();
             }
         }
+    }
+    0
+}
+
+fn cmd_remember(args: &Args) -> i32 {
+    let text = args.positionals.join(" ");
+    if text.trim().is_empty() {
+        eprintln!("usage: orcon remember <text to store in the memory bank>");
+        return 1;
+    }
+    let bank = memory::Bank::new();
+    match bank.remember(&text) {
+        Ok(path) => {
+            println!("remembered in {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_recall(args: &Args) -> i32 {
+    let bank = memory::Bank::new();
+    let query = if args.positionals.is_empty() {
+        None
+    } else {
+        Some(args.positionals.join(" "))
+    };
+    let hits = bank.recall(query.as_deref());
+    if hits.is_empty() {
+        if query.is_none() {
+            println!("(memory bank is empty — try: orcon remember \"...\")");
+        } else {
+            println!("(no matches in the memory bank)");
+        }
+        return 0;
+    }
+    for h in hits {
+        println!("{}: {}", h.source, h.line);
+    }
+    0
+}
+
+fn cmd_sessions() -> i32 {
+    let bank = memory::Bank::new();
+    let sessions = bank.list_sessions();
+    if sessions.is_empty() {
+        println!("(no saved sessions — use: orcon chat --session NAME \"...\")");
+        return 0;
+    }
+    for s in sessions {
+        println!(
+            "{:<28} {:>3} messages  {}",
+            s.name,
+            s.messages,
+            memory::format_ts(s.updated_unix)
+        );
     }
     0
 }
@@ -443,6 +548,9 @@ fn run() -> i32 {
         "doctor" => cmd_doctor(&args),
         "models" => cmd_models(&args),
         "chat" => cmd_chat(&args),
+        "remember" => cmd_remember(&args),
+        "recall" => cmd_recall(&args),
+        "sessions" => cmd_sessions(),
         "serve" => cmd_serve(&args),
         other => {
             eprintln!("unknown command '{other}'\n\n{USAGE}");

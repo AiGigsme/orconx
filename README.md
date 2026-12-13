@@ -35,8 +35,24 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | `orcon doctor [--tools-dir DIR]` | PASS/WARN/FAIL checks: config, endpoints, models, loaded models, serve-port bind, and the legacy `~/tools` audit (level score staleness, jobs file validity, knowledge memory, authorize ledger, results log). Exit 1 if any FAIL |
 | `orcon models [--endpoint NAME]` | List models across reachable endpoints (name, endpoint, size) |
 | `orcon status` | Compact endpoint health + model/loaded summary |
-| `orcon chat [-m MODEL] [--endpoint NAME] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. Conversation history is kept in-session |
+| `orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. Without `--session`, history is in-session only; with it, history persists in the memory bank across restarts |
+| `orcon remember <TEXT...>` | Append a timestamped fact to the memory bank |
+| `orcon recall [QUERY...]` | Search the memory bank (facts + saved sessions); no query = most recent facts |
+| `orcon sessions` | List saved chat sessions (name, message count, updated) |
 | `orcon serve [--host H] [--port N]` | Admin dashboard at `/` with status + chat box; JSON API: `GET /api/status`, `GET /api/models`, `POST /api/chat {"model":…,"endpoint":…,"messages":[…]}`; `GET /healthz` |
+
+## Memory bank (persistence without restarting from scratch)
+
+Chat history and facts persist under `$ORCON_HOME/memory/` (default `~/.orcon/memory/`):
+`facts.md` (appended by `orcon remember`) and `sessions/<name>.json` (written by
+`orcon chat --session NAME` after every exchange; resumed automatically next time that
+session is named). Point `ORCON_HOME` at any folder — a synced dir, an external drive —
+and the config, sessions, and facts travel with the rig. No database, no server.
+`orcon doctor` reports bank status (facts/sessions counts; WARN while the bank is still
+empty and chats are ephemeral). This replaces the fragile terminal-era chain
+(`session_carryover.json` + scheduler jobs + heartbeat state files) with plain files the
+binary reads and writes itself; the legacy audit in `doctor` still reports that stack's
+health without depending on it.
 
 Running bare `orcon` is `status`.
 
@@ -61,7 +77,8 @@ Written by `init`; hand-editable:
 (`api_key_env`); the key is read from the environment at request time and sent only as an
 `Authorization: Bearer` header. With no key set, keyless local endpoints work unchanged.
 
-Environment variables: `OLLAMA_HOST`, `ORCON_CONFIG`, `ORCON_TOOLS_DIR` (doctor audit dir,
+Environment variables: `OLLAMA_HOST`, `ORCON_CONFIG`, `ORCON_HOME` (portable home carrying
+config + memory bank, default `~/.orcon`), `ORCON_TOOLS_DIR` (doctor audit dir,
 default `~/tools`), `ORCON_HOST`, `ORCON_PORT`, `ORCON_TOKEN`.
 
 ## Security model

@@ -4,6 +4,7 @@
 //! authorize ledger. Read-only; doctor never repairs or deletes anything.
 
 use crate::config::Config;
+use crate::memory::Bank;
 use crate::rig::Rig;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -273,6 +274,30 @@ pub fn run_doctor(
             Status::Warn,
             format!("127.0.0.1:{serve_port} unavailable: {e} (another orcon serve may be running)"),
         )),
+    }
+
+    // Portable memory bank (ORCON_HOME/memory): persistent chat sessions + facts.
+    let bank = Bank::new();
+    let (exists, facts, sessions) = bank.status();
+    if exists && (facts > 0 || sessions > 0) {
+        checks.push(Check::new(
+            "memory bank",
+            Status::Pass,
+            format!(
+                "{} fact(s), {} session(s) under {} (portable via ORCON_HOME)",
+                facts,
+                sessions,
+                bank.root.display()
+            ),
+        ));
+    } else {
+        checks.push(Check::new(
+            "memory bank",
+            Status::Warn,
+            "no memory bank yet — chat history is ephemeral across restarts until \
+             `orcon remember …` or `orcon chat --session NAME` persists it (under ~/.orcon/memory)"
+                .to_string(),
+        ));
     }
 
     checks.extend(audit_tools_dir(tools_dir));
