@@ -292,7 +292,7 @@ function showProcInfo(p){
   }
   if(p.category==="LLM runtime" && lastXray?.loaded_models?.length){
     h += `<p><span class="cat">Loaded models — unload directly:</span></p>` +
-      lastXray.loaded_models.map(m=>`<div>● ${esc(m.name)} (${esc(m.endpoint)}) <button data-unload="${esc(m.name)}" data-endpoint="${esc(m.endpoint)}">Unload</button></div>`).join("");
+      lastXray.loaded_models.map(m=>`<div><span class="dot dot-on"></span>${esc(m.name)} (${esc(m.endpoint)}) <button data-unload="${esc(m.name)}" data-endpoint="${esc(m.endpoint)}">Unload</button></div>`).join("");
   }
   showInfo(h);
 }
@@ -359,7 +359,7 @@ async function loadXray(){
     }
     if(j.loaded_models && j.loaded_models.length){
       h += `<p><span class="dot dot-on"></span><span class="cat">Loaded models (connected)</span></p>`;
-      j.loaded_models.forEach(m=>{ h += `<div>● ${esc(m.name)} (${esc(m.endpoint)})${m.size_gb?" — "+m.size_gb.toFixed(1)+"GB":""} <button data-unload="${esc(m.name)}" data-endpoint="${esc(m.endpoint)}" style="font-size:.75em;padding:.1rem .45rem">Unload</button></div>`; });
+      j.loaded_models.forEach(m=>{ h += `<div><span class="dot dot-on"></span>${esc(m.name)} (${esc(m.endpoint)})${m.size_gb?" — "+m.size_gb.toFixed(1)+"GB":""} <button data-unload="${esc(m.name)}" data-endpoint="${esc(m.endpoint)}" style="font-size:.75em;padding:.1rem .45rem">Unload</button></div>`; });
     }
     const cats = {};
     (j.processes||[]).forEach(p=>{(cats[p.category]=cats[p.category]||[]).push(p);});
@@ -374,7 +374,7 @@ async function loadXray(){
       Object.values(groups).sort((a,b)=>b.rss-a.rss).forEach(g=>{
         const ports = g.ports.size ? " · :"+[...g.ports].sort((a,b)=>a-b).join(", :") : "";
         const n = g.count>1 ? ` ×${g.count}` : "";
-        h += `<div>● ${esc(g.label)}${n} — ${g.rss.toFixed(2)}GB total · ${g.cpu.toFixed(1)}%cpu max · pid ${g.firstPid}…${ports} <button data-info-pid="${g.firstPid}" title="What is this? How do I stop it safely?" style="font-size:.75em;padding:.1rem .45rem">ⓘ</button></div>`;
+        h += `<div><span class="dot dot-on"></span>${esc(g.label)}${n} — ${g.rss.toFixed(2)}GB total · ${g.cpu.toFixed(1)}%cpu max · pid ${g.firstPid}…${ports} <button data-info-pid="${g.firstPid}" title="What is this? How do I stop it safely?" style="font-size:.75em;padding:.1rem .45rem">ⓘ</button></div>`;
       });
     }
     if(j.agents&&j.agents.length){
@@ -384,7 +384,7 @@ async function loadXray(){
         const actBtn = a.state!=="not loaded"
           ? `<button data-agent-stop="${esc(a.label)}" style="font-size:.75em;padding:.1rem .45rem">Stop</button>`
           : `<button data-agent-start="${esc(a.label)}" style="font-size:.75em;padding:.1rem .45rem">Start</button>`;
-        h += `<div>${a.state==="running"?"●":"○"} ${esc(a.label)} — ${esc(a.state)}${extra} ${actBtn} <button data-agent-info="${esc(a.label)}" title="What is this agent?" style="font-size:.75em;padding:.1rem .45rem">ⓘ</button></div>`;
+        h += `<div><span class="dot${a.state==="running"?" dot-on":""}"></span>${esc(a.label)} — ${esc(a.state)}${extra} ${actBtn} <button data-agent-info="${esc(a.label)}" title="What is this agent?" style="font-size:.75em;padding:.1rem .45rem">ⓘ</button></div>`;
       });
     }
     el.innerHTML = h;
@@ -413,7 +413,7 @@ async function loadMemory(){
       h += `<p>Empty — chats save automatically as task entries; use Remember below for quick facts.</p>`;
     }
     if(j.sessions && j.sessions.length){
-      h += `<p><span class="cat">Saved chat sessions</span></p>` + j.sessions.map(s=>`<div>● ${esc(s.name)} — ${s.messages} messages · ${esc(s.updated)}</div>`).join("");
+      h += `<p><span class="cat">Saved chat sessions</span></p>` + j.sessions.map(s=>`<div><span class="dot"></span>${esc(s.name)} — ${s.messages} messages · ${esc(s.updated)}</div>`).join("");
     }
     el.innerHTML = h;
     updateRibbon();

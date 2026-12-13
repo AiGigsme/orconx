@@ -668,7 +668,7 @@ pub fn render_terminal(snap: &XraySnapshot) -> String {
                 format!(" · since {}", p.started)
             };
             out.push_str(&format!(
-                "  ● {:<28} {:>5.2}GB {:>5.1}%cpu pid{} {}{ports}{started}\n",
+                "  \u{1b}[32m●\u{1b}[0m {:<28} {:>5.2}GB {:>5.1}%cpu pid{} {}{ports}{started}\n",
                 p.label,
                 p.rss_gb,
                 p.cpu_pct,
@@ -687,7 +687,10 @@ pub fn render_terminal(snap: &XraySnapshot) -> String {
                 .size_gb
                 .map(|s| format!("{s:.1}GB"))
                 .unwrap_or_else(|| "?GB".to_string());
-            out.push_str(&format!("  ● {} ({}) {}\n", m.name, m.endpoint, size));
+            out.push_str(&format!(
+                "  \u{1b}[32m●\u{1b}[0m {} ({}) {}\n",
+                m.name, m.endpoint, size
+            ));
         }
     }
     if !snap.endpoints.is_empty() {
@@ -695,7 +698,11 @@ pub fn render_terminal(snap: &XraySnapshot) -> String {
         for e in &snap.endpoints {
             out.push_str(&format!(
                 "  {} {:<12} {} — {}\n",
-                if e.ok { "●" } else { "○" },
+                if e.ok {
+                    "\u{1b}[32m●\u{1b}[0m"
+                } else {
+                    "\u{1b}[90m○\u{1b}[0m"
+                },
                 e.name,
                 e.base_url,
                 e.detail
@@ -705,7 +712,11 @@ pub fn render_terminal(snap: &XraySnapshot) -> String {
     if !snap.agents.is_empty() {
         out.push_str("\nLaunch agents (user):\n");
         for a in &snap.agents {
-            let mark = if a.state == "running" { "●" } else { "○" };
+            let mark = if a.state == "running" {
+                "\u{1b}[32m●\u{1b}[0m"
+            } else {
+                "\u{1b}[90m○\u{1b}[0m"
+            };
             let extra = match (a.pid, a.last_exit) {
                 (Some(pid), _) => format!(" pid {pid}"),
                 (None, Some(code)) => format!(" last exit {code}"),
@@ -837,13 +848,22 @@ mod tests {
                     guide: guide_for("Agent runtime", "Hermes", "hermes"),
                 },
             ],
-            agents: vec![AgentInfo {
-                label: "ai.hermes.gateway".to_string(),
-                state: "running".to_string(),
-                pid: Some(872),
-                last_exit: Some(0),
-                guide: agent_guide("ai.hermes.gateway"),
-            }],
+            agents: vec![
+                AgentInfo {
+                    label: "ai.hermes.gateway".to_string(),
+                    state: "running".to_string(),
+                    pid: Some(872),
+                    last_exit: Some(0),
+                    guide: agent_guide("ai.hermes.gateway"),
+                },
+                AgentInfo {
+                    label: "ai.c0fi.memory-guard".to_string(),
+                    state: "not loaded".to_string(),
+                    pid: None,
+                    last_exit: None,
+                    guide: agent_guide("ai.c0fi.memory-guard"),
+                },
+            ],
             cron: vec!["0 8 * * * python3 level.py daily".to_string()],
             endpoints: vec![],
             loaded_models: vec![LoadedModel {
@@ -864,6 +884,9 @@ mod tests {
             out.contains("click ⓘ"),
             "terminal render should point at dashboard info"
         );
+        // Active items carry the green ANSI dot; inactive ones the grey hollow dot.
+        assert!(out.contains("\u{1b}[32m●"), "expected green active dot");
+        assert!(out.contains("\u{1b}[90m○"), "expected grey inactive dot");
     }
 
     #[test]
