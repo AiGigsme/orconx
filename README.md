@@ -1,0 +1,97 @@
+# OrCon — Orchestrator Constructor
+
+A portable little admin tool for **any rig**: any [Ollama](https://ollama.com) install, or any
+OpenAI-compatible local/headed endpoint (LM Studio, llama.cpp server, vLLM, hosted APIs).
+One Rust binary, almost no dependencies (`serde` + `serde_json`; stdlib TCP for HTTP) —
+build it anywhere, copy the binary anywhere.
+
+OrCon succeeds the ad-hoc Python stack in `~/tools` (capability probing, KB/memory files,
+permission ledger, schedulers — see [`docs/AUDIT.md`](docs/AUDIT.md) for the full audit and
+what was folded in vs. retired). It is deliberately small: detect your rig, tell you its
+health honestly, and chat with whatever models it finds — from the terminal, or from its own
+localhost dashboard.
+
+## Quick deploy
+
+```sh
+cargo build --release
+./target/release/orcon init     # probe endpoints, write ~/.orcon/config.json, pick a default model
+./target/release/orcon doctor   # endpoint health + legacy ~/tools audit
+./target/release/orcon models   # what can this rig run?
+./target/release/orcon chat     # REPL (or: orcon chat -m qwen3:8b "hello")
+./target/release/orcon serve    # dashboard + API on http://127.0.0.1:8788
+```
+
+`init` probes Ollama (`$OLLAMA_HOST`, default `http://127.0.0.1:11434`), LM Studio
+(`http://127.0.0.1:1234`) and llama.cpp (`http://127.0.0.1:8080`), keeps whichever answered
+(plus the Ollama entry always, so the rig works once Ollama starts), and picks a default
+model (embedding models excluded; coder/chat families preferred). Re-run with `--force` to redo.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `orcon init [--force]` | Probe candidate endpoints, write config, pick defaults |
+| `orcon doctor [--tools-dir DIR]` | PASS/WARN/FAIL checks: config, endpoints, models, loaded models, serve-port bind, and the legacy `~/tools` audit (level score staleness, jobs file validity, knowledge memory, authorize ledger, results log). Exit 1 if any FAIL |
+| `orcon models [--endpoint NAME]` | List models across reachable endpoints (name, endpoint, size) |
+| `orcon status` | Compact endpoint health + model/loaded summary |
+| `orcon chat [-m MODEL] [--endpoint NAME] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. Conversation history is kept in-session |
+| `orcon serve [--host H] [--port N]` | Admin dashboard at `/` with status + chat box; JSON API: `GET /api/status`, `GET /api/models`, `POST /api/chat {"model":…,"endpoint":…,"messages":[…]}`; `GET /healthz` |
+
+Running bare `orcon` is `status`.
+
+## Configuration
+
+File: `$ORCON_CONFIG`, else `~/.orcon/config.json`, else `./orcon.json` if present.
+Written by `init`; hand-editable:
+
+```json
+{
+  "endpoints": [
+    { "name": "ollama", "kind": "ollama", "base_url": "http://127.0.0.1:11434" },
+    { "name": "xai", "kind": "openai-compatible", "base_url": "https://api.x.ai/v1",
+      "api_key_env": "XAI_API_KEY", "default_model": "grok-4" }
+  ],
+  "default_endpoint": "ollama",
+  "default_model": "qwen3:8b"
+}
+```
+
+**Secrets are never stored in the config and never printed.** An endpoint names an env var
+(`api_key_env`); the key is read from the environment at request time and sent only as an
+`Authorization: Bearer` header. With no key set, keyless local endpoints work unchanged.
+
+Environment variables: `OLLAMA_HOST`, `ORCON_CONFIG`, `ORCON_TOOLS_DIR` (doctor audit dir,
+default `~/tools`), `ORCON_HOST`, `ORCON_PORT`, `ORCON_TOKEN`.
+
+## Security model
+
+- `serve` binds **`127.0.0.1` by default**. A non-loopback bind without `ORCON_TOKEN` is
+  **refused outright (fail-closed)**. With a token set, every route except `/healthz`
+  requires the `x-orcon-token` header (dashboard: `?token=…`).
+- The server is single-threaded stdlib HTTP — demo-grade like the other admin tools in this
+  workspace. Put it behind your own TLS/access control before exposing it anywhere.
+- Plain-`http` endpoints are spoken to directly over std TCP. `https` endpoints (hosted
+  APIs) go through the system `curl` binary if present (no TLS stack is linked); without
+  curl you get a clear error telling you so. Local rigs — the main case — need neither.
+
+## Development
+
+```sh
+cargo test            # unit tests: config/model picking, HTTP parsing, rig fixtures, doctor audit, server
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+## Legacy stack disposition
+
+`docs/AUDIT.md` audits every script in `~/tools` (the Python self-improvement stack OrCon
+succeeds): what was folded into OrCon (doctor probing, constructor-style `init`, env-only
+keys, endpoint health), what is retired in favour of the OpenCode Mac app (sessions,
+subagents, skills, instructions), and what is simply broken (`jobs.json` is empty, which
+crashes legacy `level.py`; OrCon's doctor reports it instead of dying on it). The original
+scripts are untouched — OrCon reads their state files only.
+
+## License
+
+MIT — see `LICENSE`.

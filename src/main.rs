@@ -1,0 +1,456 @@
+//! OrCon — portable orchestrator/constructor admin tool for any rig:
+//! any Ollama, or any OpenAI-compatible local LLM endpoint (LM Studio,
+//! llama.cpp server, vLLM, hosted APIs via env-var keys).
+//!
+//!   orcon init     probe the rig, write a config, pick a default model
+//!   orcon doctor   endpoint health + legacy ~/tools stack audit
+//!   orcon models   list models across reachable endpoints
+//!   orcon status   compact health + model summary
+//!   orcon chat     REPL / one-shot chat against the rig
+//!   orcon serve    localhost admin dashboard + JSON API (chat included)
+
+mod config;
+mod doctor;
+mod http;
+mod rig;
+mod server;
+
+use config::{Config, Endpoint, Kind};
+use doctor::Status;
+use rig::{ChatMsg, Rig};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+const USAGE: &str = "\
+OrCon — orchestrator/constructor for any Ollama / local-LLM rig
+
+USAGE:
+  orcon init [--force]              probe endpoints, write config, pick a default model
+  orcon doctor [--tools-dir DIR]    rig health + legacy ~/tools audit (exit 1 on any FAIL)
+  orcon models [--endpoint NAME]    list models across reachable endpoints
+  orcon status                      compact endpoint + model summary
+  orcon chat [-m MODEL] [--endpoint NAME] [PROMPT...]
+                                    one-shot if PROMPT given, else interactive REPL
+                                    REPL commands: /help /models /model [NAME] /system [TEXT] /clear /exit
+  orcon serve [--host H] [--port N] admin dashboard + API (default 127.0.0.1:8788)
+
+ENV:
+  OLLAMA_HOST           Ollama base URL or host:port (default http://127.0.0.1:11434)
+  ORCON_CONFIG          config file path (default ~/.orcon/config.json)
+  ORCON_TOOLS_DIR       legacy tools dir for doctor audit (default ~/tools)
+  ORCON_HOST/ORCON_PORT serve bind overrides
+  ORCON_TOKEN           token required for serve (x-orcon-token header); required to bind non-loopback
+
+Config files name env vars for API keys — secret values are never stored or printed.
+";
+
+struct Args {
+    command: String,
+    model: Option<String>,
+    endpoint: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    tools_dir: Option<PathBuf>,
+    force: bool,
+    positionals: Vec<String>,
+}
+
+fn parse_args() -> Args {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = Args {
+        command: argv.first().cloned().unwrap_or_default(),
+        model: None,
+        endpoint: None,
+        host: None,
+        port: None,
+        tools_dir: None,
+        force: false,
+        positionals: Vec::new(),
+    };
+    let mut i = 1usize; // skip command
+    while i < argv.len() {
+        let a = &argv[i];
+        let value = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            argv.get(*i).cloned()
+        };
+        match a.as_str() {
+            "-m" | "--model" => args.model = value(&mut i),
+            "--endpoint" => args.endpoint = value(&mut i),
+            "--host" => args.host = value(&mut i),
+            "--port" => args.port = value(&mut i).and_then(|v| v.parse().ok()),
+            "--tools-dir" => args.tools_dir = value(&mut i).map(PathBuf::from),
+            "--force" => args.force = true,
+            "-h" | "--help" | "help" => args.command = "help".to_string(),
+            other => args.positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+    args
+}
+
+fn human_size(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
+        Some(b) if b >= 1_000_000 => format!("{:.0} MB", b as f64 / 1e6),
+        Some(b) => format!("{b} B"),
+        None => "-".to_string(),
+    }
+}
+
+fn print_models(models: &[rig::ModelInfo]) {
+    if models.is_empty() {
+        println!("(no models listed by any reachable endpoint)");
+        return;
+    }
+    for m in models {
+        println!(
+            "{:<36} {:<14} {}",
+            m.name,
+            m.endpoint,
+            human_size(m.size_bytes)
+        );
+    }
+}
+
+fn cmd_init(force: bool) -> i32 {
+    let path = Config::default_path();
+    if path.exists() && !force {
+        println!("config already exists at {}", path.display());
+        println!("re-run with --force to overwrite it (current file left untouched)");
+        return 0;
+    }
+    let ollama_base = config::normalize_base_url(
+        &std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "127.0.0.1:11434".to_string()),
+    );
+    let candidates: Vec<Endpoint> = vec![
+        Endpoint {
+            name: "ollama".to_string(),
+            kind: Kind::Ollama,
+            base_url: ollama_base,
+            api_key_env: None,
+            default_model: None,
+        },
+        Endpoint {
+            name: "lmstudio".to_string(),
+            kind: Kind::OpenAi,
+            base_url: "http://127.0.0.1:1234".to_string(),
+            api_key_env: None,
+            default_model: None,
+        },
+        Endpoint {
+            name: "llamacpp".to_string(),
+            kind: Kind::OpenAi,
+            base_url: "http://127.0.0.1:8080".to_string(),
+            api_key_env: None,
+            default_model: None,
+        },
+    ];
+    let mut endpoints: Vec<Endpoint> = Vec::new();
+    let mut default_endpoint: Option<String> = None;
+    let mut default_model: Option<String> = None;
+    for ep in &candidates {
+        let client = rig::Client { ep };
+        let (ok, detail) = client.probe();
+        println!(
+            "[{}] {} {} — {}",
+            if ok { "up" } else { "down" },
+            ep.name,
+            ep.base_url,
+            detail
+        );
+        // Always keep the Ollama entry so the rig works once Ollama starts;
+        // other endpoints are only kept when they actually answered.
+        if ok || ep.name == "ollama" {
+            if ok && default_endpoint.is_none() {
+                default_endpoint = Some(ep.name.clone());
+                if let Ok(models) = client.models() {
+                    let pairs: Vec<(String, Option<u64>)> = models
+                        .iter()
+                        .map(|m| (m.name.clone(), m.size_bytes))
+                        .collect();
+                    default_model = config::pick_model(&pairs);
+                }
+            }
+            endpoints.push(ep.clone());
+        }
+    }
+    if default_endpoint.is_none() {
+        println!("warning: no endpoint answered; wrote the Ollama default anyway — start it with `ollama serve`");
+        default_endpoint = Some("ollama".to_string());
+    }
+    let cfg = Config {
+        endpoints,
+        default_endpoint: default_endpoint.clone(),
+        default_model: default_model.clone(),
+    };
+    match cfg.save_to(&path) {
+        Ok(()) => {
+            println!("wrote {}", path.display());
+            println!("default endpoint: {}", default_endpoint.unwrap_or_default());
+            match &default_model {
+                Some(m) => println!("default model:    {m}"),
+                None => println!("default model:    (none picked — pull one, e.g. `ollama pull qwen3:8b`, then `orcon init --force`)"),
+            }
+            println!("next: orcon doctor   ·   orcon chat   ·   orcon serve");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_doctor(args: &Args) -> i32 {
+    let (cfg, used) = Config::load();
+    let tools_dir = args
+        .tools_dir
+        .clone()
+        .unwrap_or_else(doctor::default_tools_dir);
+    let port = args
+        .port
+        .or_else(|| {
+            std::env::var("ORCON_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(8788);
+    let checks = doctor::run_doctor(&cfg, used.as_deref(), &tools_dir, port);
+    let mut fails = 0;
+    for c in &checks {
+        if c.status == Status::Fail {
+            fails += 1;
+        }
+        println!("[{}] {:<34} {}", c.marker(), c.name, c.detail);
+    }
+    let warns = checks.iter().filter(|c| c.status == Status::Warn).count();
+    println!(
+        "doctor: {} pass, {} warn, {} fail (legacy tools audit dir: {})",
+        checks.len() - warns - fails,
+        warns,
+        fails,
+        tools_dir.display()
+    );
+    if fails > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_status(args: &Args) -> i32 {
+    let (cfg, _used) = Config::load();
+    let rig = Rig { cfg: &cfg };
+    let health = rig.health_all();
+    let mut any_ok = false;
+    for h in &health {
+        if h.ok {
+            any_ok = true;
+        }
+        println!(
+            "[{}] {:<12} {:<22} {} — {}",
+            if h.ok { "OK" } else { "DOWN" },
+            h.name,
+            h.base_url,
+            h.kind,
+            h.detail
+        );
+    }
+    if let Some(ep_name) = &args.endpoint {
+        match rig.cfg.endpoint(Some(ep_name)) {
+            Ok(ep) => match rig.client(ep).models() {
+                Ok(models) => print_models(&models),
+                Err(e) => println!("models error: {e}"),
+            },
+            Err(e) => eprintln!("error: {e}"),
+        }
+    } else {
+        let models = rig.all_models();
+        println!("models: {}", models.len());
+        let loaded = rig.loaded_all();
+        if !loaded.is_empty() {
+            println!("loaded: {}", loaded.join(", "));
+        }
+    }
+    if any_ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_models(args: &Args) -> i32 {
+    let (cfg, _used) = Config::load();
+    let rig = Rig { cfg: &cfg };
+    if let Some(ep_name) = &args.endpoint {
+        return match rig.cfg.endpoint(Some(ep_name)) {
+            Ok(ep) => match rig.client(ep).models() {
+                Ok(models) => {
+                    print_models(&models);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+    }
+    print_models(&rig.all_models());
+    0
+}
+
+fn cmd_chat(args: &Args) -> i32 {
+    let (cfg, _used) = Config::load();
+    let rig = Rig { cfg: &cfg };
+
+    if !args.positionals.is_empty() {
+        let prompt = args.positionals.join(" ");
+        let messages = vec![ChatMsg::user(prompt)];
+        return match rig.chat(args.endpoint.as_deref(), args.model.as_deref(), &messages) {
+            Ok((_ep, _model, reply)) => {
+                println!("{reply}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+    }
+
+    // REPL over stdin (works interactively and piped).
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut history: Vec<ChatMsg> = Vec::new();
+    let mut system_prompt: Option<String> = None;
+    let mut model_override: Option<String> = args.model.clone();
+
+    loop {
+        print!("orcon> ");
+        let _ = std::io::stdout().flush();
+        let Some(line) = lines.next() else { break };
+        let Ok(line) = line else { break };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        match line.as_str() {
+            "/exit" | "/quit" => break,
+            "/help" => {
+                println!("commands: /models  /model [NAME]  /system [TEXT]  /clear  /exit");
+                continue;
+            }
+            "/clear" => {
+                history.clear();
+                println!("(history cleared)");
+                continue;
+            }
+            "/models" => {
+                print_models(&rig.all_models());
+                continue;
+            }
+            _ if line.starts_with("/model") => {
+                let name = line.strip_prefix("/model").unwrap().trim();
+                if name.is_empty() {
+                    match rig.resolve(args.endpoint.as_deref(), model_override.as_deref()) {
+                        Ok((ep, model)) => println!("current: {model} via {}", ep.name),
+                        Err(e) => println!("error: {e}"),
+                    }
+                } else {
+                    model_override = Some(name.to_string());
+                    println!("model set to {name}");
+                }
+                continue;
+            }
+            _ if line.starts_with("/system") => {
+                let text = line.strip_prefix("/system").unwrap().trim();
+                if text.is_empty() {
+                    system_prompt = None;
+                    println!("(system prompt cleared)");
+                } else {
+                    system_prompt = Some(text.to_string());
+                    println!("(system prompt set)");
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        history.push(ChatMsg::user(line));
+        let mut messages: Vec<ChatMsg> = Vec::new();
+        if let Some(s) = &system_prompt {
+            messages.push(ChatMsg::system(s.clone()));
+        }
+        messages.extend(history.iter().cloned());
+        match rig.chat(
+            args.endpoint.as_deref(),
+            model_override.as_deref(),
+            &messages,
+        ) {
+            Ok((_ep, _model, reply)) => {
+                println!("{reply}");
+                history.push(ChatMsg::assistant(reply));
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                history.pop();
+            }
+        }
+    }
+    0
+}
+
+fn cmd_serve(args: &Args) -> i32 {
+    let (cfg, _used) = Config::load();
+    let host = args
+        .host
+        .clone()
+        .or_else(|| std::env::var("ORCON_HOST").ok())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = args
+        .port
+        .or_else(|| {
+            std::env::var("ORCON_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(8788);
+    let token = std::env::var("ORCON_TOKEN").ok().filter(|t| !t.is_empty());
+    match server::serve(cfg, &host, port, token) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn run() -> i32 {
+    let args = parse_args();
+    match args.command.as_str() {
+        "" | "status" => cmd_status(&args),
+        "help" | "-h" | "--help" => {
+            print!("{USAGE}");
+            0
+        }
+        "init" => cmd_init(args.force),
+        "doctor" => cmd_doctor(&args),
+        "models" => cmd_models(&args),
+        "chat" => cmd_chat(&args),
+        "serve" => cmd_serve(&args),
+        other => {
+            eprintln!("unknown command '{other}'\n\n{USAGE}");
+            1
+        }
+    }
+}
+
+fn main() {
+    std::process::exit(run());
+}
