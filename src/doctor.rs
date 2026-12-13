@@ -209,7 +209,7 @@ pub struct RamInfo {
 
 const GB: f64 = 1_073_741_824.0;
 /// Safety margin kept aside in fit verdicts (system + apps need breathing room).
-pub const FIT_SAFETY_GB: f64 = 2.0;
+pub use crate::config::FIT_SAFETY_GB;
 
 pub fn parse_vm_stat(text: &str) -> Option<(f64, std::collections::BTreeMap<String, u64>)> {
     let mut page_size: f64 = 4096.0;

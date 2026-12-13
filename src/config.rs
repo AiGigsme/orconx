@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Safety margin (GB) kept aside when judging whether a model fits RAM.
+pub const FIT_SAFETY_GB: f64 = 2.0;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -192,6 +195,28 @@ pub fn pick_model(models: &[(String, Option<u64>)]) -> Option<String> {
     best.map(|(_, _, name)| name)
 }
 
+/// Like `pick_model`, but prefers models that actually fit the rig's
+/// currently-available RAM (size ≤ available − safety margin). Models of
+/// unknown size are kept as candidates. Falls back to `pick_model` when
+/// nothing fits (or availability is unknown).
+pub fn pick_model_fitting(
+    models: &[(String, Option<u64>)],
+    available_gb: Option<f64>,
+) -> Option<String> {
+    if let Some(av) = available_gb {
+        let limit_bytes = ((av - FIT_SAFETY_GB).max(0.0) * 1_073_741_824.0) as u64;
+        let fitting: Vec<(String, Option<u64>)> = models
+            .iter()
+            .filter(|(_, size)| size.map(|s| s <= limit_bytes).unwrap_or(true))
+            .cloned()
+            .collect();
+        if !fitting.is_empty() {
+            return pick_model(&fitting);
+        }
+    }
+    pick_model(models)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +264,30 @@ mod tests {
         // Same family score: larger wins.
         assert_eq!(pick_model(&models).as_deref(), Some("mistral:7b"));
         assert_eq!(pick_model(&[]), None);
+    }
+
+    #[test]
+    fn pick_fitting_skips_oversized_default() {
+        // The 51GB-on-36GB-rig accident: available ~17GB -> limit ~15GB.
+        let models = vec![
+            ("qwen3-coder-next:latest".to_string(), Some(51_000_000_000)),
+            ("qwen3-coder:30b".to_string(), Some(18_000_000_000)),
+            ("qwen3:8b".to_string(), Some(5_200_000_000)),
+        ];
+        assert_eq!(
+            pick_model_fitting(&models, Some(17.0)).as_deref(),
+            Some("qwen3:8b")
+        );
+        // Nothing fits -> fall back to plain preference (coder still wins).
+        assert_eq!(
+            pick_model_fitting(&models, Some(4.0)).as_deref(),
+            Some("qwen3-coder-next:latest")
+        );
+        // Unknown availability -> plain preference.
+        assert_eq!(
+            pick_model_fitting(&models, None).as_deref(),
+            Some("qwen3-coder-next:latest")
+        );
     }
 
     #[test]

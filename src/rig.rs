@@ -347,7 +347,10 @@ impl<'a> Rig<'a> {
                         .iter()
                         .map(|m| (m.name.clone(), m.size_bytes))
                         .collect();
-                    crate::config::pick_model(&pairs)
+                    // Prefer a model that fits current available RAM — never
+                    // silently pick a 51GB model for a 36GB rig.
+                    let available = crate::doctor::probe_ram().map(|r| r.available_gb);
+                    crate::config::pick_model_fitting(&pairs, available)
                         .ok_or_else(|| format!("endpoint '{}' lists no chat models", ep.name))?
                 }
             },

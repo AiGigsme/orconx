@@ -41,7 +41,7 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | `orcon recall [QUERY...]` | Search the memory bank (facts + saved sessions); no query = most recent facts |
 | `orcon sessions` | List saved chat sessions (name, message count, updated) |
 | `orcon xray` (alias `monitor`) | Behind-the-curtain monitor: categorized processes (LLM runtimes, agent runtimes like Hermes/OpenClaw, rig apps, local servers + ports), RAM, launch agents, cron, endpoints, loaded models |
-| `orcon serve [--host H] [--port N]` | Admin dashboard at `/` with status, **live X-Ray panel** (auto-refresh 5s) + chat box; JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `POST /api/chat {"model":…,"endpoint":…,"messages":[…]}`; `GET /healthz` |
+| `orcon serve [--host H] [--port N]` | Admin dashboard at `/`: rig status, **live X-Ray panel** (auto-refresh 5s, identical processes grouped), **Memory bank panel** (recent facts, saved sessions, Remember/Recall boxes), chat with model dropdown + Load button + optional persistent `--session`. JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `GET /api/memory`, `POST /api/load`, `POST /api/remember`, `POST /api/recall`, `POST /api/chat {"model":…,"endpoint":…,"session":…,"messages":[…]}`; `GET /healthz`. Thread per connection — a long cold model load no longer freezes the page. Unknown-model note: "loaded: none" is normal — Ollama loads on first chat/`/api/load` and unloads after ~5 min idle |
 
 ## Memory bank (persistence without restarting from scratch)
 
@@ -99,7 +99,8 @@ default `~/tools`), `ORCON_HOST`, `ORCON_PORT`, `ORCON_TOKEN`.
 - `serve` binds **`127.0.0.1` by default**. A non-loopback bind without `ORCON_TOKEN` is
   **refused outright (fail-closed)**. With a token set, every route except `/healthz`
   requires the `x-orcon-token` header (dashboard: `?token=…`).
-- The server is single-threaded stdlib HTTP — demo-grade like the other admin tools in this
+- The server is thread-per-connection stdlib HTTP (a long cold model load blocks only
+  its own chat request, not the dashboard) — still demo-grade like the other admin tools in this
   workspace. Put it behind your own TLS/access control before exposing it anywhere.
 - Plain-`http` endpoints are spoken to directly over std TCP. `https` endpoints (hosted
   APIs) go through the system `curl` binary if present (no TLS stack is linked); without

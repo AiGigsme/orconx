@@ -188,7 +188,11 @@ fn cmd_init(force: bool) -> i32 {
                         .iter()
                         .map(|m| (m.name.clone(), m.size_bytes))
                         .collect();
-                    default_model = config::pick_model(&pairs);
+                    let available = doctor::probe_ram().map(|r| r.available_gb);
+                    if let Some(av) = available {
+                        println!("available RAM ≈{av:.1}GB — default model picked to fit");
+                    }
+                    default_model = config::pick_model_fitting(&pairs, available);
                 }
             }
             endpoints.push(ep.clone());

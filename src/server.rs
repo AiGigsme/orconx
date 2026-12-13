@@ -71,7 +71,7 @@ fn json_response(stream: &mut TcpStream, status: u16, value: &Value) {
     respond(stream, status, "application/json", &value.to_string());
 }
 
-const DASHBOARD: &str = r#"<!DOCTYPE html>
+const DASHBOARD: &str = r##"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>OrCon</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -85,16 +85,32 @@ button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:.5rem 1r
 #xray{background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:1rem;font-size:.92em}
 .cat{color:#7dd3fc;font-weight:600}
 .ramrow{font-weight:600}
+.box{background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:1rem;font-size:.92em}
+input,select{background:#1a1a1a;color:#eee;border:1px solid #444;border-radius:6px;padding:.35rem}
+button:disabled{opacity:.5;cursor:wait}
+nav a{color:#7dd3fc;margin-right:.8rem}
+.small{font-size:.85em;color:#999}
 </style></head><body>
 <h1>OrCon</h1>
 <p>Orchestrator / constructor admin for your local LLM rig.</p>
-<h2>Rig status</h2>
+<nav><a href="#status-sec">Status</a><a href="#xray-sec">X-Ray</a><a href="#memory-sec">Memory bank</a><a href="#chat-sec">Chat</a></nav>
+<h2 id="status-sec">Rig status</h2>
 <div id="status">loading…</div>
-<h2>X-Ray — behind the curtain</h2>
+<h2 id="xray-sec">X-Ray — behind the curtain</h2>
 <div id="xray">loading…</div>
-<p style="font-size:.85em;color:#999">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron.</p>
-<h2>Chat</h2>
-<p><label>Model (blank = rig default): <input id="model" size="28"></label></p>
+<p class="small">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron. Identical processes are grouped (×N).</p>
+<h2 id="memory-sec">Memory bank</h2>
+<div id="meminfo" class="box">loading…</div>
+<p><textarea id="facttext" placeholder="Remember this… (stored in ~/.orcon/memory/facts.md)"></textarea></p>
+<p><button id="rememberbtn">Remember</button>
+<input id="recallq" size="34" placeholder="Search memory bank…">
+<button id="recallbtn">Recall</button></p>
+<div id="recallout" class="box" style="display:none"></div>
+<h2 id="chat-sec">Chat</h2>
+<p><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
+<button id="loadbtn">Load selected model</button></p>
+<p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
+<p><label>Session (blank = ephemeral, not saved): <input id="session" size="24" placeholder="e.g. rig-work"></label></p>
 <textarea id="prompt" placeholder="Ask the local model…"></textarea>
 <p><button id="send">Send</button></p>
 <div id="reply"></div>
@@ -105,21 +121,51 @@ async function load(){
     const r = await fetch("/api/status",{headers: token?{"x-orcon-token":token}:{}});
     const j = await r.json();
     const lines = (j.endpoints||[]).map(e=>`${e.ok?"OK  ":"DOWN"} ${e.name} (${e.kind}) ${e.base_url} — ${e.detail}`);
-    lines.push(`models: ${(j.models||[]).length}, loaded: ${(j.loaded||[]).join(", ")||"none"}`);
+    lines.push(`models: ${(j.models||[]).length}, loaded: ${(j.loaded||[]).join(", ")||"none (first chat or Load will start one)"}`);
     document.getElementById("status").textContent = lines.join("\n");
+    const sel = document.getElementById("model");
+    const cur = sel.value;
+    sel.innerHTML = `<option value="">Rig default: ${esc(j.default_model||"(first listed)")}</option>` +
+      (j.models||[]).map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    if([...sel.options].some(o=>o.value===cur)) sel.value = cur;
   }catch(e){ document.getElementById("status").textContent = "status failed: "+e; }
 }
+document.getElementById("loadbtn").onclick = async ()=>{
+  const btn = document.getElementById("loadbtn");
+  const sendBtn = document.getElementById("send");
+  const note = document.getElementById("loadnote");
+  const model = document.getElementById("model").value.trim();
+  btn.disabled = true;
+  sendBtn.disabled = true; // avoid racing the model load with a chat request
+  note.textContent = "Loading model… cold start can take a while (the rest of the page stays live).";
+  try{
+    const r = await fetch("/api/load",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({model: model||null})});
+    const j = await r.json();
+    note.textContent = r.ok ? `Loaded ${j.model} — chat away.` : ("load failed: "+(j.error||r.status)+" — pick a smaller model from the dropdown (see doctor --fit).");
+  }catch(e){ note.textContent = "load failed: "+e; }
+  btn.disabled = false;
+  sendBtn.disabled = false;
+  load();
+};
 document.getElementById("send").onclick = async ()=>{
-  const out = document.getElementById("reply"); out.textContent = "thinking…";
+  const btn = document.getElementById("send");
+  const out = document.getElementById("reply");
+  const session = document.getElementById("session").value.trim();
+  btn.disabled = true;
+  out.textContent = "Waiting for the model… (first use loads it — cold start can take a minute; the rest of the page stays live)";
   const model = document.getElementById("model").value.trim();
   const content = document.getElementById("prompt").value;
   try{
     const r = await fetch("/api/chat",{method:"POST",
       headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
-      body: JSON.stringify({model: model||null, messages:[{role:"user",content}]})});
+      body: JSON.stringify({model: model||null, session: session||null, messages:[{role:"user",content}]})});
     const j = await r.json();
-    out.textContent = r.ok ? j.reply : ("error: "+(j.error||r.status));
+    out.textContent = r.ok ? j.reply + (j.session ? `\n\n(saved to memory session "${j.session}")` : "") : ("error: "+(j.error||r.status));
   }catch(e){ out.textContent = "error: "+e; }
+  btn.disabled = false;
+  load();
 };
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function loadXray(){
@@ -137,9 +183,16 @@ async function loadXray(){
     (j.processes||[]).forEach(p=>{(cats[p.category]=cats[p.category]||[]).push(p);});
     for(const cat of Object.keys(cats)){
       h += `<p><span class="cat">${esc(cat)}</span></p>`;
+      const groups = {};
       cats[cat].forEach(p=>{
-        const ports = (p.ports&&p.ports.length) ? " · :"+p.ports.join(", :") : "";
-        h += `<div>● ${esc(p.label)} — ${p.rss_gb.toFixed(2)}GB · ${p.cpu_pct.toFixed(1)}%cpu · pid ${p.pid}${ports}</div>`;
+        const g = groups[p.label] || (groups[p.label] = {label:p.label, count:0, rss:0, cpu:0, ports:new Set(), firstPid:p.pid});
+        g.count++; g.rss += p.rss_gb; g.cpu = Math.max(g.cpu, p.cpu_pct);
+        (p.ports||[]).forEach(x=>g.ports.add(x));
+      });
+      Object.values(groups).sort((a,b)=>b.rss-a.rss).forEach(g=>{
+        const ports = g.ports.size ? " · :"+[...g.ports].sort((a,b)=>a-b).join(", :") : "";
+        const n = g.count>1 ? ` ×${g.count}` : "";
+        h += `<div>● ${esc(g.label)}${n} — ${g.rss.toFixed(2)}GB total · ${g.cpu.toFixed(1)}%cpu max · pid ${g.firstPid}…${ports}</div>`;
       });
     }
     if(j.agents&&j.agents.length){
@@ -152,11 +205,55 @@ async function loadXray(){
     el.innerHTML = h;
   }catch(e){ el.textContent = "xray failed: "+e; }
 }
+async function loadMemory(){
+  const el = document.getElementById("meminfo");
+  try{
+    const r = await fetch("/api/memory",{headers: token?{"x-orcon-token":token}:{}});
+    const j = await r.json();
+    let h = `<p><span class="cat">Bank:</span> ${esc(j.root)} — ${j.facts_total} fact(s), ${(j.sessions||[]).length} session(s)</p>`;
+    if(j.facts_recent && j.facts_recent.length){
+      h += `<p><span class="cat">Recent facts</span></p>` + j.facts_recent.map(f=>`<div>• ${esc(f)}</div>`).join("");
+    } else {
+      h += `<p>Empty — use Remember below, or chat with a session name to start persisting history.</p>`;
+    }
+    if(j.sessions && j.sessions.length){
+      h += `<p><span class="cat">Saved chat sessions</span></p>` + j.sessions.map(s=>`<div>● ${esc(s.name)} — ${s.messages} messages · ${esc(s.updated)}</div>`).join("");
+    }
+    el.innerHTML = h;
+  }catch(e){ el.textContent = "memory failed: "+e; }
+}
+document.getElementById("rememberbtn").onclick = async ()=>{
+  const text = document.getElementById("facttext").value.trim();
+  if(!text) return;
+  try{
+    const r = await fetch("/api/remember",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({text})});
+    const j = await r.json();
+    if(r.ok){ document.getElementById("facttext").value=""; loadMemory(); }
+    else alert("remember failed: "+(j.error||r.status));
+  }catch(e){ alert("remember failed: "+e); }
+};
+document.getElementById("recallbtn").onclick = async ()=>{
+  const out = document.getElementById("recallout");
+  const q = document.getElementById("recallq").value.trim();
+  out.style.display = "block"; out.textContent = "searching…";
+  try{
+    const r = await fetch("/api/recall",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({query:q||null})});
+    const j = await r.json();
+    out.innerHTML = (j.hits&&j.hits.length)
+      ? j.hits.map(h=>`<div>• [${esc(h.source)}] ${esc(h.line)}</div>`).join("")
+      : "(no matches in the memory bank)";
+  }catch(e){ out.textContent = "recall failed: "+e; }
+};
 load();
 loadXray();
-setInterval(loadXray, 5000);
+loadMemory();
+setInterval(()=>{ loadXray(); loadMemory(); }, 5000);
 </script>
-</body></html>"#;
+</body></html>"##;
 
 fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
     // Read request: headers then Content-Length body (cap 1 MiB total).
@@ -262,12 +359,31 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
             let model = value
                 .get("model")
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
             let endpoint = value
                 .get("endpoint")
                 .and_then(Value::as_str)
-                .map(str::to_string);
-            let mut messages: Vec<ChatMsg> = Vec::new();
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let session_name = value
+                .get("session")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let bank = crate::memory::Bank::new();
+            let mut history: Vec<ChatMsg> = Vec::new();
+            if let Some(name) = &session_name {
+                match bank.load_session(name) {
+                    Ok(Some(msgs)) => history = msgs,
+                    Ok(None) => {}
+                    Err(e) => {
+                        json_response(stream, 502, &json!({"error": e}));
+                        return;
+                    }
+                }
+            }
+            let mut new_messages: Vec<ChatMsg> = Vec::new();
             if let Some(arr) = value.get("messages").and_then(Value::as_array) {
                 for m in arr {
                     let role = m
@@ -280,21 +396,141 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    messages.push(ChatMsg { role, content });
+                    new_messages.push(ChatMsg { role, content });
                 }
             }
-            if messages.is_empty() {
+            if new_messages.is_empty() {
                 json_response(stream, 502, &json!({"error": "messages array is empty"}));
                 return;
             }
+            let mut messages = history.clone();
+            messages.extend(new_messages.iter().cloned());
             match rig.chat(endpoint.as_deref(), model.as_deref(), &messages) {
-                Ok((ep_name, model_name, reply)) => json_response(
+                Ok((ep_name, model_name, reply)) => {
+                    if let Some(name) = &session_name {
+                        history.extend(new_messages);
+                        history.push(ChatMsg::assistant(reply.clone()));
+                        if let Err(e) = bank.save_session(name, &history) {
+                            eprintln!("warning: could not persist session {name}: {e}");
+                        }
+                    }
+                    json_response(
+                        stream,
+                        200,
+                        &json!({"endpoint": ep_name, "model": model_name, "reply": reply, "session": session_name}),
+                    )
+                }
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("POST", "/api/load") => {
+            // Warm a model into memory: one tiny chat round-trip. Ollama
+            // loads on first request and unloads after ~5 min idle, which
+            // is why status can show "loaded: none" minutes later.
+            let parsed: Result<Value, _> = serde_json::from_str(&req.body);
+            let value = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(
+                        stream,
+                        502,
+                        &json!({"error": format!("invalid JSON body: {e}")}),
+                    );
+                    return;
+                }
+            };
+            let model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let endpoint = value
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            match rig.resolve(endpoint.as_deref(), model.as_deref()) {
+                Ok((ep, model_name)) => {
+                    match rig.client(ep).chat(&model_name, &[ChatMsg::user("ping")]) {
+                        Ok(_) => json_response(
+                            stream,
+                            200,
+                            &json!({"endpoint": ep.name, "model": model_name, "loaded": true}),
+                        ),
+                        Err(e) => json_response(stream, 502, &json!({"error": e})),
+                    }
+                }
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("GET", "/api/memory") => {
+            let bank = crate::memory::Bank::new();
+            let facts = bank.facts();
+            let recent: Vec<String> = facts.iter().rev().take(20).rev().cloned().collect();
+            json_response(
+                stream,
+                200,
+                &json!({
+                    "root": bank.root.display().to_string(),
+                    "facts_total": facts.len(),
+                    "facts_recent": recent,
+                    "sessions": bank.list_sessions().iter().map(|s| json!({
+                        "name": s.name,
+                        "messages": s.messages,
+                        "updated": crate::memory::format_ts(s.updated_unix),
+                    })).collect::<Vec<_>>(),
+                }),
+            );
+        }
+        ("POST", "/api/remember") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req.body);
+            let value = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(
+                        stream,
+                        502,
+                        &json!({"error": format!("invalid JSON body: {e}")}),
+                    );
+                    return;
+                }
+            };
+            let text = value.get("text").and_then(Value::as_str).unwrap_or("");
+            let bank = crate::memory::Bank::new();
+            match bank.remember(text) {
+                Ok(path) => json_response(
                     stream,
                     200,
-                    &json!({"endpoint": ep_name, "model": model_name, "reply": reply}),
+                    &json!({"ok": true, "path": path.display().to_string()}),
                 ),
                 Err(e) => json_response(stream, 502, &json!({"error": e})),
             }
+        }
+        ("POST", "/api/recall") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req.body);
+            let value = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    json_response(
+                        stream,
+                        502,
+                        &json!({"error": format!("invalid JSON body: {e}")}),
+                    );
+                    return;
+                }
+            };
+            let query = value
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let bank = crate::memory::Bank::new();
+            let hits = bank.recall(query.as_deref());
+            json_response(
+                stream,
+                200,
+                &json!({"hits": hits.iter().map(|h| json!({"source": h.source, "line": h.line, "score": h.score})).collect::<Vec<_>>() }),
+            );
         }
         ("GET", "/api/xray") => {
             let snap = crate::xray::collect_snapshot(cfg);
@@ -324,9 +560,16 @@ pub fn serve(cfg: Config, host: &str, port: u16, token: Option<String>) -> Resul
     if token.is_some() {
         println!("token auth on: pass header x-orcon-token (dashboard: ?token=…)");
     }
+    let cfg = std::sync::Arc::new(cfg);
     for stream in listener.incoming() {
         match stream {
-            Ok(mut s) => handle(&mut s, &cfg, token.as_deref()),
+            Ok(mut s) => {
+                let cfg = std::sync::Arc::clone(&cfg);
+                let token = token.clone();
+                // Thread per connection: a long cold model load in /api/chat
+                // must not freeze the dashboard, xray refresh, or healthz.
+                std::thread::spawn(move || handle(&mut s, &cfg, token.as_deref()));
+            }
             Err(e) => eprintln!("accept error: {e}"),
         }
     }
