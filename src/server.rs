@@ -90,6 +90,8 @@ input,select{background:#1a1a1a;color:#eee;border:1px solid #444;border-radius:6
 button:disabled{opacity:.5;cursor:wait}
 nav a{color:#7dd3fc;margin-right:.8rem}
 .small{font-size:.85em;color:#999}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:#666;margin-right:7px;vertical-align:middle}
+.dot-on{background:#22c55e;box-shadow:0 0 8px #22c55e}
 </style></head><body>
 <h1>OrCon</h1>
 <p>Orchestrator / constructor admin for your local LLM rig.</p>
@@ -107,8 +109,8 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <button id="recallbtn">Recall</button></p>
 <div id="recallout" class="box" style="display:none"></div>
 <h2 id="chat-sec">Chat</h2>
-<p><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
-<button id="loadbtn">Load selected model</button></p>
+<p><span id="modeldot" class="dot" title="not loaded"></span><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
+<button id="loadbtn">Load selected model</button> <span id="modelstate" class="small"></span></p>
 <p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
 <p><label>Session (blank = ephemeral, not saved): <input id="session" size="24" placeholder="e.g. rig-work"></label></p>
 <textarea id="prompt" placeholder="Ask the local model…"></textarea>
@@ -116,18 +118,38 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <div id="reply"></div>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
+let lastStatus = null;
+function loadedNames(j){ return (j.loaded||[]).map(s=>String(s).split(" (")[0].trim()); }
+function updateModelDot(){
+  const sel = document.getElementById("model");
+  const dot = document.getElementById("modeldot");
+  const state = document.getElementById("modelstate");
+  if(!sel || !dot || !state || !lastStatus) return;
+  const names = loadedNames(lastStatus);
+  const selected = sel.value || lastStatus.default_model || "";
+  const on = selected !== "" && names.includes(selected);
+  dot.className = "dot" + (on ? " dot-on" : "");
+  dot.title = on ? `loaded: ${selected}` : "not loaded";
+  state.textContent = !selected ? "" : on
+    ? `connected — ${selected} loaded`
+    : `not loaded — Load or first chat will start ${selected}`;
+  state.style.color = on ? "#4ade80" : "";
+}
 async function load(){
   try{
     const r = await fetch("/api/status",{headers: token?{"x-orcon-token":token}:{}});
     const j = await r.json();
     const lines = (j.endpoints||[]).map(e=>`${e.ok?"OK  ":"DOWN"} ${e.name} (${e.kind}) ${e.base_url} — ${e.detail}`);
     lines.push(`models: ${(j.models||[]).length}, loaded: ${(j.loaded||[]).join(", ")||"none (first chat or Load will start one)"}`);
-    document.getElementById("status").textContent = lines.join("\n");
+    lastStatus = j;
+    const anyLoaded = (j.loaded||[]).length > 0;
+    document.getElementById("status").innerHTML = `<span class="dot${anyLoaded?" dot-on":""}" title="${anyLoaded?"a model is loaded":"no model loaded"}"></span>` + esc(lines.join("\n"));
     const sel = document.getElementById("model");
     const cur = sel.value;
     sel.innerHTML = `<option value="">Rig default: ${esc(j.default_model||"(first listed)")}</option>` +
       (j.models||[]).map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join("");
     if([...sel.options].some(o=>o.value===cur)) sel.value = cur;
+    updateModelDot();
   }catch(e){ document.getElementById("status").textContent = "status failed: "+e; }
 }
 document.getElementById("loadbtn").onclick = async ()=>{
@@ -178,6 +200,10 @@ async function loadXray(){
       const pct = Math.round(j.ram.resident_gb/j.ram.total_gb*100);
       h += `<p class="ramrow">RAM ${j.ram.resident_gb.toFixed(1)}GB resident of ${j.ram.total_gb.toFixed(1)}GB (${pct}%) · ≈${j.ram.available_gb.toFixed(1)}GB available · swap ${j.ram.swap_used_gb.toFixed(2)}GB</p>`;
       h += `<div style="background:#222;height:10px;border-radius:5px;margin-bottom:.5rem"><div style="background:#2563eb;height:10px;border-radius:5px;width:${pct}%"></div></div>`;
+    }
+    if(j.loaded_models && j.loaded_models.length){
+      h += `<p><span class="dot dot-on"></span><span class="cat">Loaded models (connected)</span></p>`;
+      j.loaded_models.forEach(m=>{ h += `<div>● ${esc(m.name)} (${esc(m.endpoint)})${m.size_gb?" — "+m.size_gb.toFixed(1)+"GB":""}</div>`; });
     }
     const cats = {};
     (j.processes||[]).forEach(p=>{(cats[p.category]=cats[p.category]||[]).push(p);});
@@ -248,10 +274,11 @@ document.getElementById("recallbtn").onclick = async ()=>{
       : "(no matches in the memory bank)";
   }catch(e){ out.textContent = "recall failed: "+e; }
 };
+document.getElementById("model").addEventListener("change", updateModelDot);
 load();
 loadXray();
 loadMemory();
-setInterval(()=>{ loadXray(); loadMemory(); }, 5000);
+setInterval(()=>{ load(); loadXray(); loadMemory(); }, 5000);
 </script>
 </body></html>"##;
 
@@ -588,6 +615,17 @@ mod tests {
         assert_eq!(req.path, "/api/chat");
         assert_eq!(req.token.as_deref(), Some("sekrit"));
         assert_eq!(req.body, "{}");
+    }
+
+    #[test]
+    fn dashboard_has_connected_indicator() {
+        // Green-dot loaded indicator (status line + model selector) and the
+        // load/memory API wiring must be present in the served dashboard.
+        assert!(DASHBOARD.contains("modeldot"));
+        assert!(DASHBOARD.contains("dot-on"));
+        assert!(DASHBOARD.contains("updateModelDot"));
+        assert!(DASHBOARD.contains("/api/load"));
+        assert!(DASHBOARD.contains("/api/memory"));
     }
 
     #[test]

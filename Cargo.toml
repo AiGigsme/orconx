@@ -1,6 +1,6 @@
 [package]
 name = "orcon"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.85"
 description = "OrCon — portable orchestrator/constructor admin tool for any Ollama or OpenAI-compatible local LLM rig"
