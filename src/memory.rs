@@ -297,6 +297,20 @@ impl Bank {
         )
     }
 
+    /// Save a generated report file under `memory/reports/`; returns its path.
+    pub fn save_report(&self, content: &str) -> Result<PathBuf, String> {
+        let dir = self.root.join("reports");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let name = format!("xray-{}.md", format_ts(now_unix()).replace(':', "-"));
+        let path = dir.join(name);
+        let mut text = content.to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
     pub fn tasks_path(&self) -> PathBuf {
         self.root.join("tasks.md")
     }

@@ -42,12 +42,13 @@ USAGE:
                                     ~/tools audit (exit 1 on any FAIL). Warn-only: never kills
   orconx models [--endpoint NAME]    list models across reachable endpoints
   orconx status                      compact endpoint + model summary
-  orconx chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [PROMPT...]
+  orconx chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [--xray-context] [PROMPT...]
                                     one-shot if PROMPT given, else interactive REPL
                                     REPL commands: /help /models /model [NAME] /system [TEXT] /clear /exit
                                     History persists in the memory bank by default
                                     (session `default`, or NAME); --ephemeral opts out
-                                    for one-off chats
+                                    for one-off chats; --xray-context attaches a compact
+                                    live X-Ray snapshot as system context
   orconx unload [-m MODEL] [--endpoint NAME]
                                     unload a model from memory (Ollama keep_alive=0);
                                     with no model, unloads every loaded model on the endpoint
@@ -63,6 +64,8 @@ USAGE:
   orconx sessions                    list saved chat sessions in the memory bank
   orconx xray                        behind-the-curtain monitor: LLM/agent processes, ports,
                                     RAM, launch agents, cron (also at serve dashboard + /api/xray)
+  orconx report [--save]            print a detailed X-Ray report (deterministic, no LLM);
+                                    --save also stores it in the memory bank (reports/ + task)
   orconx serve [--host H] [--port N] admin dashboard + API (default 127.0.0.1:8788)
 
 ENV:
@@ -84,6 +87,8 @@ struct Args {
     endpoint: Option<String>,
     session: Option<String>,
     ephemeral: bool,
+    xray_context: bool,
+    save_report: bool,
     host: Option<String>,
     port: Option<u16>,
     tools_dir: Option<PathBuf>,
@@ -100,6 +105,8 @@ fn parse_args() -> Args {
         endpoint: None,
         session: None,
         ephemeral: false,
+        xray_context: false,
+        save_report: false,
         host: None,
         port: None,
         tools_dir: None,
@@ -119,6 +126,8 @@ fn parse_args() -> Args {
             "--endpoint" => args.endpoint = value(&mut i),
             "--session" => args.session = value(&mut i),
             "--ephemeral" => args.ephemeral = true,
+            "--xray-context" => args.xray_context = true,
+            "--save" => args.save_report = true,
             "--host" => args.host = value(&mut i),
             "--port" => args.port = value(&mut i).and_then(|v| v.parse().ok()),
             "--tools-dir" => args.tools_dir = value(&mut i).map(PathBuf::from),
@@ -406,11 +415,22 @@ fn cmd_chat(args: &Args) -> i32 {
             }
         }
     };
+    let xray_ctx: Option<String> = if args.xray_context {
+        let snap = xray::collect_snapshot(&cfg);
+        let ctx = xray::chat_context(&snap);
+        eprintln!("(xray context attached: {} chars)", ctx.len());
+        Some(ctx)
+    } else {
+        None
+    };
 
     if !args.positionals.is_empty() {
         let prompt = args.positionals.join(" ");
         let mut messages = history.clone();
         messages.push(ChatMsg::user(prompt.clone()));
+        if let Some(ctx) = &xray_ctx {
+            messages.insert(0, ChatMsg::system(ctx.clone()));
+        }
         return match rig.chat(args.endpoint.as_deref(), args.model.as_deref(), &messages) {
             Ok((_ep, model_name, reply)) => {
                 let user_text = prompt.clone();
@@ -489,6 +509,9 @@ fn cmd_chat(args: &Args) -> i32 {
         let user_text = line.clone();
         history.push(ChatMsg::user(line));
         let mut messages: Vec<ChatMsg> = Vec::new();
+        if let Some(ctx) = &xray_ctx {
+            messages.push(ChatMsg::system(ctx.clone()));
+        }
         if let Some(s) = &system_prompt {
             messages.push(ChatMsg::system(s.clone()));
         }
@@ -694,6 +717,43 @@ fn cmd_agent(args: &Args) -> i32 {
     }
 }
 
+fn cmd_report(args: &Args) -> i32 {
+    let (cfg, _used) = Config::load();
+    let snap = xray::collect_snapshot(&cfg);
+    let bank = memory::Bank::new();
+    let (_, facts, sessions, tasks) = bank.status();
+    let report = xray::render_report(&snap, (facts, sessions, tasks));
+    if args.save_report {
+        match bank.save_report(&report) {
+            Ok(path) => {
+                let draft = memory::TaskDraft {
+                    title: format!("X-Ray detailed report — {}", snap.generated_at),
+                    request: "Detailed X-Ray report (generated from live snapshot, no LLM)"
+                        .to_string(),
+                    results: xray::report_bullets(&snap),
+                    actions: vec![format!("report saved: {}", path.display())],
+                    links: Vec::new(),
+                    builds: Vec::new(),
+                    meta: "source report · model none".to_string(),
+                };
+                match bank.append_task(&draft) {
+                    Ok(idx) => eprintln!("saved {} (task #{idx})", path.display()),
+                    Err(e) => eprintln!("warning: task save failed: {e}"),
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+    print!("{report}");
+    if !report.ends_with('\n') {
+        println!();
+    }
+    0
+}
+
 fn cmd_remember(args: &Args) -> i32 {
     let text = args.positionals.join(" ");
     if text.trim().is_empty() {
@@ -796,6 +856,7 @@ fn run() -> i32 {
         "chat" => cmd_chat(&args),
         "unload" => cmd_unload(&args),
         "agent" => cmd_agent(&args),
+        "report" => cmd_report(&args),
         "log-task" => cmd_log_task(&args),
         "tasks" => cmd_tasks(&args),
         "task" => cmd_task_show(&args),

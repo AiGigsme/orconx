@@ -734,6 +734,228 @@ pub fn render_terminal(snap: &XraySnapshot) -> String {
     out
 }
 
+/// One-line summary bullets for a snapshot (used by reports + saved tasks).
+pub fn report_bullets(snap: &XraySnapshot) -> Vec<String> {
+    let mut out = Vec::new();
+    let up = snap.endpoints.iter().filter(|e| e.ok).count();
+    out.push(format!(
+        "endpoints: {up} of {} up ({})",
+        snap.endpoints.len(),
+        snap.endpoints
+            .iter()
+            .map(|e| e.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    if snap.loaded_models.is_empty() {
+        out.push("loaded models: none (Ollama loads on demand)".to_string());
+    } else {
+        out.push(format!(
+            "loaded models: {}",
+            snap.loaded_models
+                .iter()
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    match &snap.ram {
+        Some(r) => {
+            let pct = if r.total_gb > 0.0 {
+                r.resident_gb / r.total_gb * 100.0
+            } else {
+                0.0
+            };
+            out.push(format!(
+                "RAM: {:.1}GB resident of {:.1}GB ({pct:.0}%), ≈{:.1}GB available, swap {:.2}GB",
+                r.resident_gb, r.total_gb, r.available_gb, r.swap_used_gb
+            ));
+        }
+        None => out.push("RAM: probe unavailable on this platform".to_string()),
+    }
+    if let Some(top) = snap.processes.first() {
+        out.push(format!(
+            "largest resident: {} {:.1}GB (pid {})",
+            top.label, top.rss_gb, top.pid
+        ));
+    }
+    let running = snap.agents.iter().filter(|a| a.state == "running").count();
+    out.push(format!(
+        "launch agents: {running} running of {}",
+        snap.agents.len()
+    ));
+    out
+}
+
+/// Full deterministic Markdown report from a snapshot (no LLM involved) —
+/// "xray" here always means this computer rig, never a medical image.
+pub fn render_report(
+    snap: &XraySnapshot,
+    bank_counts: (usize, usize, usize), // facts, sessions, tasks
+) -> String {
+    let mut out = format!("# OrConX X-Ray Report — {}\n\n", snap.generated_at);
+    out.push_str(
+        "Generated deterministically from the live rig snapshot — no LLM involved.\n\n## Summary\n\n",
+    );
+    for b in report_bullets(snap) {
+        out.push_str(&format!("- {b}\n"));
+    }
+    out.push_str(&format!(
+        "- memory bank: {} fact(s), {} session(s), {} task(s)\n",
+        bank_counts.0, bank_counts.1, bank_counts.2
+    ));
+    out.push_str("\n## Endpoints\n\n");
+    if snap.endpoints.is_empty() {
+        out.push_str("- (none configured)\n");
+    }
+    for e in &snap.endpoints {
+        out.push_str(&format!(
+            "- {} {} ({} ) {} — {}\n",
+            if e.ok { "●" } else { "○" },
+            e.name,
+            e.kind,
+            e.base_url,
+            e.detail
+        ));
+    }
+    out.push_str("\n## Loaded LLM models\n\n");
+    if snap.loaded_models.is_empty() {
+        out.push_str("- (none loaded — Ollama loads on demand and unloads after ~5 min idle)\n");
+    }
+    for m in &snap.loaded_models {
+        let size = m
+            .size_gb
+            .map(|s| format!(" — {s:.1}GB"))
+            .unwrap_or_default();
+        out.push_str(&format!("- ● {} ({}){size}\n", m.name, m.endpoint));
+    }
+    out.push_str("\n## Processes\n");
+    let max_rss = snap
+        .processes
+        .iter()
+        .map(|p| p.rss_gb)
+        .fold(0.0f64, f64::max);
+    let _ = max_rss;
+    for cat in CATEGORIES {
+        let procs: Vec<&ProcInfo> = snap
+            .processes
+            .iter()
+            .filter(|p| p.category == cat)
+            .collect();
+        if procs.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n### {cat}\n\n"));
+        for p in procs {
+            let ports = if p.ports.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · :{}",
+                    p.ports
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", :")
+                )
+            };
+            let started = if p.started.is_empty() {
+                String::new()
+            } else {
+                format!(" · since {}", p.started)
+            };
+            out.push_str(&format!(
+                "- ● {} — pid {}, {:.2}GB RSS, {:.1}%cpu{ports}{started}\n",
+                p.label, p.pid, p.rss_gb, p.cpu_pct
+            ));
+            out.push_str(&format!("  - what: {}\n", p.guide.what));
+            for s in &p.guide.stop {
+                out.push_str(&format!("  - stop: {s}\n"));
+            }
+        }
+    }
+    out.push_str("\n## Launch agents\n\n");
+    if snap.agents.is_empty() {
+        out.push_str("- (none found)\n");
+    }
+    for a in &snap.agents {
+        let mark = if a.state == "running" { "●" } else { "○" };
+        let extra = match (a.pid, a.last_exit) {
+            (Some(pid), _) => format!(" pid {pid}"),
+            (None, Some(code)) => format!(" last exit {code}"),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "- {mark} {} — {}{extra} — {}\n",
+            a.label, a.state, a.guide
+        ));
+    }
+    out.push_str("\n## Cron\n\n");
+    if snap.cron.is_empty() {
+        out.push_str("- (no user crontab entries)\n");
+    }
+    for line in &snap.cron {
+        out.push_str(&format!("- `{line}`\n"));
+    }
+    out
+}
+
+/// Compact snapshot context injected into chat so the model answers about
+/// THIS rig (its xray) instead of guessing — e.g. medical images.
+pub fn chat_context(snap: &XraySnapshot) -> String {
+    let eps: Vec<String> = snap
+        .endpoints
+        .iter()
+        .map(|e| {
+            format!(
+                "{} ({}) {} — {}",
+                e.name,
+                e.kind,
+                e.base_url,
+                if e.ok { "up" } else { "DOWN" }
+            )
+        })
+        .collect();
+    let loaded: Vec<String> = snap
+        .loaded_models
+        .iter()
+        .map(|m| match m.size_gb {
+            Some(s) => format!("{} ({}, {s:.1}GB)", m.name, m.endpoint),
+            None => format!("{} ({})", m.name, m.endpoint),
+        })
+        .collect();
+    let ram = match &snap.ram {
+        Some(r) => format!(
+            "{:.1}GB resident of {:.1}GB, ≈{:.1}GB available, swap {:.2}GB",
+            r.resident_gb, r.total_gb, r.available_gb, r.swap_used_gb
+        ),
+        None => "unavailable on this platform".to_string(),
+    };
+    let top: Vec<String> = snap
+        .processes
+        .iter()
+        .take(6)
+        .map(|p| format!("{} {:.1}GB", p.label, p.rss_gb))
+        .collect();
+    let running: Vec<String> = snap
+        .agents
+        .iter()
+        .filter(|a| a.state == "running")
+        .map(|a| a.label.clone())
+        .collect();
+    format!(
+        "OrConX X-Ray snapshot of THIS computer (generated {}; \"xray\" here means this system snapshot, not a medical X-ray): \
+         endpoints: {}; loaded models: {}; RAM: {}; top processes: {}; running agents: {}. \
+         Use this context when the user asks about xray, reports, what's running, or stopping things on this machine.",
+        snap.generated_at,
+        if eps.is_empty() { "none configured".to_string() } else { eps.join("; ") },
+        if loaded.is_empty() { "none loaded".to_string() } else { loaded.join(", ") },
+        ram,
+        if top.is_empty() { "none".to_string() } else { top.join(", ") },
+        if running.is_empty() { "none".to_string() } else { running.join(", ") },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +1135,70 @@ mod tests {
         // Unknown labels are refused before any launchctl call.
         assert!(agent_action("com.example.definitely-not-real", "stop").is_err());
         assert!(agent_action("ai.hermes.gateway", "explode").is_err());
+    }
+
+    #[test]
+    fn report_and_chat_context_are_rig_grounded() {
+        let snap = XraySnapshot {
+            generated_at: "2026-12-13T16:00:00Z".to_string(),
+            ram: Some(RamView {
+                total_gb: 36.0,
+                resident_gb: 18.5,
+                free_gb: 17.5,
+                available_gb: 16.0,
+                swap_used_gb: 1.8,
+            }),
+            processes: vec![ProcInfo {
+                pid: 42,
+                label: "Ollama llama-server".to_string(),
+                category: "LLM runtime".to_string(),
+                rss_gb: 9.5,
+                cpu_pct: 0.4,
+                started: "Sun Dec 13 09:00:00 2026".to_string(),
+                ports: vec![11434],
+                detail: "llama-server".to_string(),
+                guide: guide_for("LLM runtime", "Ollama llama-server", "llama-server"),
+            }],
+            agents: vec![AgentInfo {
+                label: "ai.hermes.gateway".to_string(),
+                state: "running".to_string(),
+                pid: Some(872),
+                last_exit: Some(0),
+                guide: agent_guide("ai.hermes.gateway"),
+            }],
+            cron: vec!["0 8 * * * python3 level.py daily".to_string()],
+            endpoints: vec![crate::rig::EndpointHealth {
+                name: "ollama".to_string(),
+                kind: "ollama".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                ok: true,
+                detail: "ollama 0.40.21".to_string(),
+            }],
+            loaded_models: vec![LoadedModel {
+                name: "qwen3:8b".to_string(),
+                endpoint: "ollama".to_string(),
+                size_gb: Some(8.8),
+            }],
+        };
+        let report = render_report(&snap, (0, 2, 3));
+        assert!(report.starts_with("# OrConX X-Ray Report"), "{report}");
+        assert!(report.contains("Ollama llama-server"));
+        assert!(report.contains("orconx unload"));
+        assert!(report.contains("memory bank: 0 fact(s), 2 session(s), 3 task(s)"));
+        assert!(report.contains("ai.hermes.gateway"));
+        assert!(report.contains("level.py daily"));
+        assert!(
+            !report.to_lowercase().contains("patient"),
+            "report must stay rig-flavored: {report}"
+        );
+
+        let ctx = chat_context(&snap);
+        assert!(ctx.contains("not a medical X-ray"), "{ctx}");
+        assert!(ctx.contains("qwen3:8b"));
+        assert!(ctx.contains("ollama"));
+        assert!(ctx.contains("ai.hermes.gateway"));
+        let bullets = report_bullets(&snap);
+        assert!(bullets.iter().any(|b| b.contains("qwen3:8b")));
+        assert!(bullets.iter().any(|b| b.contains("1 of 1 up")));
     }
 }

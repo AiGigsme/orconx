@@ -109,6 +109,7 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <button id="loadbtn">Load selected model</button> <button id="unloadbtn" type="button">Unload selected model</button> <span id="modelstate" class="small"></span></p>
 <p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
 <p><label>Session (saved automatically — clear field for ephemeral): <input id="session" size="24" value="dashboard" placeholder="e.g. rig-work"></label></p>
+<p><label><input type="checkbox" id="xrayctx" checked> Include X-Ray context in chat (so “xray” means this rig, not medical)</label></p>
 <textarea id="prompt" placeholder="Ask the local model…"></textarea>
 <p><button id="send">Send</button></p>
 <div id="reply"></div>
@@ -132,6 +133,8 @@ orconx chat -m qwen3:8b "hello"
 <h2 id="xray-sec">X-Ray — behind the curtain</h2>
 <div id="xray">loading…</div>
 <div id="infopanel" class="box" style="display:none;margin-top:.5rem"></div>
+<p><button id="reportbtn" type="button">Detailed Report</button> <button id="savereportbtn" type="button">Save report to memory</button> <span id="reportnote" class="small"></span></p>
+<pre id="reportout" class="box" style="display:none;white-space:pre-wrap"></pre>
 <p class="small">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron. Identical processes are grouped (×N).</p>
 <h2 id="memory-sec">Memory bank</h2>
 <div id="meminfo" class="box">loading…</div>
@@ -339,7 +342,7 @@ document.getElementById("send").onclick = async ()=>{
   try{
     const r = await fetch("/api/chat",{method:"POST",
       headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
-      body: JSON.stringify({model: model||null, session: session, messages:[{role:"user",content}]})});
+      body: JSON.stringify({model: model||null, session: session, xray_context: document.getElementById("xrayctx").checked, messages:[{role:"user",content}]})});
     const j = await r.json();
     out.textContent = r.ok ? j.reply + (j.session ? `\n\n(saved to memory session "${j.session}")` : "") : ("error: "+(j.error||r.status));
   }catch(e){ out.textContent = "error: "+e; }
@@ -393,6 +396,25 @@ async function loadXray(){
     updateRibbon();
   }catch(e){ el.textContent = "xray failed: "+e; }
 }
+document.getElementById("reportbtn").onclick = async ()=>{
+  const out = document.getElementById("reportout");
+  out.style.display = "block"; out.textContent = "generating detailed report…";
+  try{
+    const r = await fetch("/api/report",{headers: token?{"x-orcon-token":token}:{}});
+    out.textContent = r.ok ? await r.text() : "report failed: "+r.status;
+  }catch(e){ out.textContent = "report failed: "+e; }
+};
+document.getElementById("savereportbtn").onclick = async ()=>{
+  const note = document.getElementById("reportnote");
+  note.textContent = "saving…";
+  try{
+    const r = await fetch("/api/report/save",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})}, body:"{}"});
+    const j = await r.json();
+    note.textContent = r.ok ? `saved: ${j.path} (task #${j.task_idx})` : "save failed: "+(j.error||r.status);
+    if(r.ok) loadMemory();
+  }catch(e){ note.textContent = "save failed: "+e; }
+};
 async function loadMemory(){
   const el = document.getElementById("meminfo");
   try{
@@ -631,6 +653,14 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
             }
             let mut messages = history.clone();
             messages.extend(new_messages.iter().cloned());
+            if value
+                .get("xray_context")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let snap = crate::xray::collect_snapshot(cfg);
+                messages.insert(0, ChatMsg::system(crate::xray::chat_context(&snap)));
+            }
             match rig.chat(endpoint.as_deref(), model.as_deref(), &messages) {
                 Ok((ep_name, model_name, reply)) => {
                     if let Some(name) = &session_name {
@@ -845,6 +875,42 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                     200,
                     &json!({"label": label, "action": action, "output": msg}),
                 ),
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("GET", "/api/report") => {
+            let snap = crate::xray::collect_snapshot(cfg);
+            let bank = crate::memory::Bank::new();
+            let (_, facts, sessions, tasks) = bank.status();
+            let report = crate::xray::render_report(&snap, (facts, sessions, tasks));
+            respond(stream, 200, "text/markdown; charset=utf-8", &report);
+        }
+        ("POST", "/api/report/save") => {
+            let snap = crate::xray::collect_snapshot(cfg);
+            let bank = crate::memory::Bank::new();
+            let (_, facts, sessions, tasks) = bank.status();
+            let report = crate::xray::render_report(&snap, (facts, sessions, tasks));
+            match bank.save_report(&report) {
+                Ok(path) => {
+                    let draft = crate::memory::TaskDraft {
+                        title: format!("X-Ray detailed report — {}", snap.generated_at),
+                        request: "Detailed X-Ray report (generated from live snapshot, no LLM)"
+                            .to_string(),
+                        results: crate::xray::report_bullets(&snap),
+                        actions: vec![format!("report saved: {}", path.display())],
+                        links: Vec::new(),
+                        builds: Vec::new(),
+                        meta: "source report · model none".to_string(),
+                    };
+                    match bank.append_task(&draft) {
+                        Ok(idx) => json_response(
+                            stream,
+                            200,
+                            &json!({"path": path.display().to_string(), "task_idx": idx}),
+                        ),
+                        Err(e) => json_response(stream, 502, &json!({"error": e})),
+                    }
+                }
                 Err(e) => json_response(stream, 502, &json!({"error": e})),
             }
         }
