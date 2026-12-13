@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 pub struct ToolSpec {
     pub name: &'static str,
     pub label: &'static str,
+    pub repo: &'static str,
     pub candidates: Vec<&'static str>,
     pub hint: &'static str,
 }
@@ -23,6 +24,7 @@ pub fn known_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "forge",
             label: "Forge editor",
+            repo: "https://github.com/AiGigsme/forge",
             candidates: vec![
                 "~/Documents/Default Project/target/release/forge",
                 "~/Documents/Default Project/dist/Forge.app/Contents/MacOS/forge",
@@ -35,6 +37,7 @@ pub fn known_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "filemap",
             label: "FileMap",
+            repo: "https://github.com/AiGigsme/filemap",
             candidates: vec![
                 "~/filemap/target/release/filemap",
                 "~/Documents/Default Project/filemap/target/release/filemap",
@@ -47,6 +50,7 @@ pub fn known_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "mcprs",
             label: "MCPrs daemon",
+            repo: "https://github.com/AiGigsme/mcprs",
             candidates: vec![
                 "~/grok-connect-bot/dist/MCPrs.app/Contents/MacOS/mcprs",
                 "~/grok-connect-bot/target/release/mcprs",
@@ -56,6 +60,7 @@ pub fn known_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "dotdna",
             label: "DotDNA",
+            repo: "https://github.com/AiGigsme/dotdna",
             candidates: vec![
                 "~/dotdna/target/release/dotdna",
                 "~/dotdna/target/debug/dotdna",
@@ -65,6 +70,7 @@ pub fn known_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "c0fi",
             label: "C0fi",
+            repo: "https://github.com/AiGigsme/c0fi",
             candidates: vec!["~/c0fi/c0fi_server.py", "~/c0fi/start.sh"],
             hint: "run ./start.sh in ~/c0fi (engine on :8790)",
         },
@@ -144,8 +150,11 @@ pub fn find_tool_binary(name: &str) -> Option<(ToolSpec, PathBuf)> {
 pub struct ToolStatus {
     pub name: String,
     pub label: String,
+    /// True when an installed binary was found on this rig (✓ in status UI).
     pub found: bool,
     pub binary: Option<String>,
+    /// Upstream GitHub repo — shown when not installed.
+    pub repo: String,
     pub hint: String,
     pub running: usize,
     pub ports: Vec<u16>,
@@ -186,6 +195,7 @@ pub fn status_table() -> Vec<ToolStatus> {
                 label: spec.label.to_string(),
                 found: binary.is_some(),
                 binary: binary.map(|b| b.to_string_lossy().to_string()),
+                repo: spec.repo.to_string(),
                 hint: spec.hint.to_string(),
                 running,
                 ports,
@@ -246,6 +256,21 @@ mod tests {
         let names: Vec<&str> = known_tools().iter().map(|t| t.name).collect();
         for want in ["forge", "filemap", "mcprs", "dotdna", "c0fi"] {
             assert!(names.contains(&want), "missing {want} in {names:?}");
+        }
+        // Every tool links its upstream repo (shown when not installed).
+        for spec in known_tools() {
+            assert!(
+                spec.repo.starts_with("https://github.com/AiGigsme/"),
+                "{} repo={}",
+                spec.name,
+                spec.repo
+            );
+            assert!(
+                spec.repo.ends_with(spec.name),
+                "{} repo={}",
+                spec.name,
+                spec.repo
+            );
         }
     }
 

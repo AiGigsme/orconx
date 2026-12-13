@@ -430,9 +430,14 @@ async function loadTools(){
     const j = await r.json();
     el.innerHTML = (j.tools||[]).map(t=>{
       const dot = t.running>0 ? "dot dot-on" : "dot";
-      const bin = t.found ? esc(t.binary||"") : `not found (${esc(t.hint)})`;
+      const mark = t.found
+        ? `<span style="color:#4ade80" title="installed">✓</span>`
+        : `<span style="color:#f87171" title="not installed">✗</span>`;
+      const bin = t.found
+        ? esc(t.binary||"")
+        : `not installed — <a href="${esc(t.repo)}" target="_blank" rel="noopener">${esc(t.repo)}</a> (${esc(t.hint)})`;
       const run = t.running>0 ? ` · running ×${t.running}${t.ports&&t.ports.length?" :"+t.ports.join(", :"):""}` : "";
-      return `<div><span class="${dot}"></span><b>${esc(t.label)}</b> (${esc(t.name)}) — ${bin}${run}</div>`;
+      return `<div><span class="${dot}"></span>${mark} <b>${esc(t.label)}</b> (${esc(t.name)}) — ${bin}${run}</div>`;
     }).join("") || "no tools registered";
   }catch(e){ el.textContent = "tools failed: "+e; }
 }
@@ -1041,7 +1046,7 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                 200,
                 &json!({"tools": table.iter().map(|t| json!({
                     "name": t.name, "label": t.label, "found": t.found,
-                    "binary": t.binary, "hint": t.hint, "running": t.running, "ports": t.ports,
+                    "binary": t.binary, "repo": t.repo, "hint": t.hint, "running": t.running, "ports": t.ports,
                 })).collect::<Vec<_>>() }),
             );
         }
@@ -1224,6 +1229,7 @@ mod tests {
         assert!(DASHBOARD.contains("/api/tools/run"));
         assert!(DASHBOARD.contains("Archive memory bank now"));
         assert!(DASHBOARD.contains("data-archive-restore"));
+        assert!(DASHBOARD.contains("not installed —"));
         // Memory fields are labeled as two separate actions (big box = remember, small box = recall).
         assert!(DASHBOARD.contains("Remember a fact"));
         assert!(DASHBOARD.contains("Search memory"));

@@ -850,10 +850,11 @@ fn cmd_tools(args: &Args) -> i32 {
         "" => {
             for t in tools::status_table() {
                 let dot = if t.running > 0 { "●" } else { "○" };
-                let bin = t
-                    .binary
-                    .clone()
-                    .unwrap_or_else(|| format!("not found ({})", t.hint));
+                let (check, bin) = if t.found {
+                    ("✓", t.binary.clone().unwrap_or_default())
+                } else {
+                    ("✗", format!("not installed — {} ({})", t.repo, t.hint))
+                };
                 let run = if t.running > 0 {
                     let ports = if t.ports.is_empty() {
                         String::new()
@@ -871,7 +872,7 @@ fn cmd_tools(args: &Args) -> i32 {
                 } else {
                     String::new()
                 };
-                println!("{dot} {:<8} {}{run}", t.name, bin);
+                println!("{dot} {check} {:<8} {}{run}", t.name, bin);
             }
             0
         }
