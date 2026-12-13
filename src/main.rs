@@ -15,6 +15,7 @@ mod http;
 mod memory;
 mod rig;
 mod server;
+mod xray;
 
 use config::{Config, Endpoint, Kind};
 use doctor::Status;
@@ -40,6 +41,8 @@ USAGE:
   orcon remember <TEXT...>          append a fact to the portable memory bank (~/.orcon/memory)
   orcon recall [QUERY...]           search the memory bank (no query: most recent facts)
   orcon sessions                    list saved chat sessions in the memory bank
+  orcon xray                        behind-the-curtain monitor: LLM/agent processes, ports,
+                                    RAM, launch agents, cron (also at serve dashboard + /api/xray)
   orcon serve [--host H] [--port N] admin dashboard + API (default 127.0.0.1:8788)
 
 ENV:
@@ -557,6 +560,12 @@ fn run() -> i32 {
         "remember" => cmd_remember(&args),
         "recall" => cmd_recall(&args),
         "sessions" => cmd_sessions(),
+        "xray" | "monitor" => {
+            let (cfg, _used) = Config::load();
+            let snap = xray::collect_snapshot(&cfg);
+            print!("{}", xray::render_terminal(&snap));
+            0
+        }
         "serve" => cmd_serve(&args),
         other => {
             eprintln!("unknown command '{other}'\n\n{USAGE}");

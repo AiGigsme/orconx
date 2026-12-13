@@ -40,7 +40,8 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | `orcon remember <TEXT...>` | Append a timestamped fact to the memory bank |
 | `orcon recall [QUERY...]` | Search the memory bank (facts + saved sessions); no query = most recent facts |
 | `orcon sessions` | List saved chat sessions (name, message count, updated) |
-| `orcon serve [--host H] [--port N]` | Admin dashboard at `/` with status + chat box; JSON API: `GET /api/status`, `GET /api/models`, `POST /api/chat {"model":…,"endpoint":…,"messages":[…]}`; `GET /healthz` |
+| `orcon xray` (alias `monitor`) | Behind-the-curtain monitor: categorized processes (LLM runtimes, agent runtimes like Hermes/OpenClaw, rig apps, local servers + ports), RAM, launch agents, cron, endpoints, loaded models |
+| `orcon serve [--host H] [--port N]` | Admin dashboard at `/` with status, **live X-Ray panel** (auto-refresh 5s) + chat box; JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `POST /api/chat {"model":…,"endpoint":…,"messages":[…]}`; `GET /healthz` |
 
 ## Memory bank (persistence without restarting from scratch)
 
@@ -56,6 +57,17 @@ binary reads and writes itself; the legacy audit in `doctor` still reports that 
 health without depending on it.
 
 Running bare `orcon` is `status`.
+
+## X-Ray monitor
+
+`orcon xray` (terminal) and the `serve` dashboard's X-Ray panel (auto-refreshing,
+backed by `GET /api/xray`) answer "what is actually running on this rig?" at a glance:
+LLM instances (Ollama `llama-server`s, Magnitude, LM Studio) with RSS/CPU/ports and
+loaded models; agent runtimes (Hermes, OpenClaw) and their gateways; this workspace's
+own apps and daemons (MCPrs, DotDNA, C0fi, training-platform's server, …); user launch
+agents with running/last-exit/not-loaded state (including installed-but-unloaded ones);
+cron entries; endpoints and RAM headroom. Read-only — xray observes via
+`ps`/`lsof`/`launchctl`/`crontab`, it never signals or kills anything.
 
 ## Configuration
 

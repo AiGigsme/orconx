@@ -82,11 +82,17 @@ code{background:#222;padding:.1em .3em;border-radius:4px}
 textarea{width:100%;height:5rem;background:#1a1a1a;color:#eee;border:1px solid #333;border-radius:8px}
 button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:.5rem 1rem;cursor:pointer}
 #reply{background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:1rem;white-space:pre-wrap;margin-top:1rem}
+#xray{background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:1rem;font-size:.92em}
+.cat{color:#7dd3fc;font-weight:600}
+.ramrow{font-weight:600}
 </style></head><body>
 <h1>OrCon</h1>
 <p>Orchestrator / constructor admin for your local LLM rig.</p>
 <h2>Rig status</h2>
 <div id="status">loading…</div>
+<h2>X-Ray — behind the curtain</h2>
+<div id="xray">loading…</div>
+<p style="font-size:.85em;color:#999">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron.</p>
 <h2>Chat</h2>
 <p><label>Model (blank = rig default): <input id="model" size="28"></label></p>
 <textarea id="prompt" placeholder="Ask the local model…"></textarea>
@@ -115,7 +121,40 @@ document.getElementById("send").onclick = async ()=>{
     out.textContent = r.ok ? j.reply : ("error: "+(j.error||r.status));
   }catch(e){ out.textContent = "error: "+e; }
 };
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function loadXray(){
+  const el = document.getElementById("xray");
+  try{
+    const r = await fetch("/api/xray",{headers: token?{"x-orcon-token":token}:{}});
+    const j = await r.json();
+    let h = "";
+    if(j.ram){
+      const pct = Math.round(j.ram.resident_gb/j.ram.total_gb*100);
+      h += `<p class="ramrow">RAM ${j.ram.resident_gb.toFixed(1)}GB resident of ${j.ram.total_gb.toFixed(1)}GB (${pct}%) · ≈${j.ram.available_gb.toFixed(1)}GB available · swap ${j.ram.swap_used_gb.toFixed(2)}GB</p>`;
+      h += `<div style="background:#222;height:10px;border-radius:5px;margin-bottom:.5rem"><div style="background:#2563eb;height:10px;border-radius:5px;width:${pct}%"></div></div>`;
+    }
+    const cats = {};
+    (j.processes||[]).forEach(p=>{(cats[p.category]=cats[p.category]||[]).push(p);});
+    for(const cat of Object.keys(cats)){
+      h += `<p><span class="cat">${esc(cat)}</span></p>`;
+      cats[cat].forEach(p=>{
+        const ports = (p.ports&&p.ports.length) ? " · :"+p.ports.join(", :") : "";
+        h += `<div>● ${esc(p.label)} — ${p.rss_gb.toFixed(2)}GB · ${p.cpu_pct.toFixed(1)}%cpu · pid ${p.pid}${ports}</div>`;
+      });
+    }
+    if(j.agents&&j.agents.length){
+      h += `<p><span class="cat">Launch agents</span></p>`;
+      j.agents.forEach(a=>{
+        const extra = a.pid ? " pid "+a.pid : (a.last_exit!==null&&a.last_exit!==undefined ? " exit "+a.last_exit : "");
+        h += `<div>${a.state==="running"?"●":"○"} ${esc(a.label)} — ${esc(a.state)}${extra}</div>`;
+      });
+    }
+    el.innerHTML = h;
+  }catch(e){ el.textContent = "xray failed: "+e; }
+}
 load();
+loadXray();
+setInterval(loadXray, 5000);
 </script>
 </body></html>"#;
 
@@ -255,6 +294,17 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                     &json!({"endpoint": ep_name, "model": model_name, "reply": reply}),
                 ),
                 Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("GET", "/api/xray") => {
+            let snap = crate::xray::collect_snapshot(cfg);
+            match serde_json::to_value(&snap) {
+                Ok(v) => json_response(stream, 200, &v),
+                Err(e) => json_response(
+                    stream,
+                    502,
+                    &json!({"error": format!("xray serialize: {e}")}),
+                ),
             }
         }
         _ => json_response(stream, 404, &json!({"error": "not found"})),
