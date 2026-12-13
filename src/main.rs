@@ -39,7 +39,10 @@ USAGE:
                                     REPL commands: /help /models /model [NAME] /system [TEXT] /clear /exit
                                     History persists in the memory bank by default
                                     (session `default`, or NAME); --ephemeral opts out
-                                    opts out for one-off chats
+                                    for one-off chats
+  orcon unload [-m MODEL] [--endpoint NAME]
+                                    unload a model from memory (Ollama keep_alive=0);
+                                    with no model, unloads every loaded model on the endpoint
   orcon remember <TEXT...>          append a fact to the portable memory bank (~/.orcon/memory)
   orcon recall [QUERY...]           search the memory bank (facts + tasks + sessions)
   orcon log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]...
@@ -636,6 +639,37 @@ fn cmd_task_show(args: &Args) -> i32 {
     }
 }
 
+fn cmd_unload(args: &Args) -> i32 {
+    let (cfg, _used) = Config::load();
+    let rig = Rig { cfg: &cfg };
+    let model_arg = args
+        .model
+        .clone()
+        .or_else(|| args.positionals.first().cloned())
+        .filter(|s| !s.is_empty());
+    match rig.unload(args.endpoint.as_deref(), model_arg.as_deref()) {
+        Ok((ep_name, done, errors)) => {
+            if done.is_empty() && errors.is_empty() {
+                println!("no models loaded on {ep_name} — nothing to unload");
+            } else if !done.is_empty() {
+                println!("unloaded from {ep_name}: {}", done.join(", "));
+            }
+            for e in &errors {
+                eprintln!("warning: {e}");
+            }
+            if errors.is_empty() || !done.is_empty() {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
 fn cmd_remember(args: &Args) -> i32 {
     let text = args.positionals.join(" ");
     if text.trim().is_empty() {
@@ -732,6 +766,7 @@ fn run() -> i32 {
         "doctor" => cmd_doctor(&args),
         "models" => cmd_models(&args),
         "chat" => cmd_chat(&args),
+        "unload" => cmd_unload(&args),
         "log-task" => cmd_log_task(&args),
         "tasks" => cmd_tasks(&args),
         "task" => cmd_task_show(&args),

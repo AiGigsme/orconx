@@ -161,6 +161,14 @@ pub fn parse_openai_chat(body: &str) -> Result<String, String> {
         .ok_or_else(|| "chat reply missing choices[0].message.content".to_string())
 }
 
+/// Which loaded models to unload: the named one, or all of them.
+pub fn unload_targets(loaded: &[String], model: Option<&str>) -> Vec<String> {
+    match model {
+        Some(m) => vec![m.to_string()],
+        None => loaded.to_vec(),
+    }
+}
+
 pub struct Client<'a> {
     pub ep: &'a Endpoint,
 }
@@ -238,6 +246,25 @@ impl<'a> Client<'a> {
             Ok(r) if r.status == 200 => parse_ollama_loaded_sizes(&r.body),
             _ => Vec::new(),
         }
+    }
+
+    /// Unload a model from memory. Ollama: a generate request with
+    /// `keep_alive: 0` unloads immediately after responding. Other
+    /// endpoint kinds are server-managed — reported, never faked.
+    pub fn unload(&self, model: &str) -> Result<(), String> {
+        if self.ep.kind != Kind::Ollama {
+            return Err(format!(
+                "unload not supported for {} endpoints (endpoint '{}' is server-managed)",
+                self.ep.kind.as_str(),
+                self.ep.name
+            ));
+        }
+        let body = json!({"model": model, "prompt": "", "stream": false, "keep_alive": 0});
+        let resp = self.post_json("/api/generate", &body)?;
+        if resp.status != 200 {
+            return Err(err_snippet(&resp));
+        }
+        Ok(())
     }
 
     pub fn chat(&self, model: &str, messages: &[ChatMsg]) -> Result<String, String> {
@@ -358,6 +385,35 @@ impl<'a> Rig<'a> {
         Ok((ep, model))
     }
 
+    /// Unload one model, or every loaded model on the endpoint when
+    /// `model` is None. Returns (endpoint, unloaded, per-model errors).
+    pub fn unload(
+        &self,
+        endpoint_name: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(String, Vec<String>, Vec<String>), String> {
+        let ep = self.cfg.endpoint(endpoint_name)?;
+        let client = self.client(ep);
+        let loaded: Vec<String> = client
+            .loaded_detailed()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let targets = unload_targets(&loaded, model);
+        let mut done = Vec::new();
+        let mut errors = Vec::new();
+        for t in &targets {
+            match client.unload(t) {
+                Ok(()) => done.push(t.clone()),
+                Err(e) => errors.push(format!("{t}: {e}")),
+            }
+        }
+        if done.is_empty() && !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok((ep.name.clone(), done, errors))
+    }
+
     pub fn chat(
         &self,
         endpoint_name: Option<&str>,
@@ -394,6 +450,16 @@ mod tests {
 
         let loaded = r#"{"models":[{"name":"qwen3:8b"}]}"#;
         assert_eq!(parse_ollama_loaded(loaded), vec!["qwen3:8b".to_string()]);
+    }
+
+    #[test]
+    fn unload_targets_named_or_all() {
+        let loaded = vec!["qwen3:8b".to_string(), "llama3.1:8b".to_string()];
+        assert_eq!(unload_targets(&loaded, Some("qwen3:8b")), vec!["qwen3:8b"]);
+        assert_eq!(unload_targets(&loaded, None), loaded);
+        assert_eq!(unload_targets(&[], None), Vec::<String>::new());
+        // Named model is attempted even if not currently listed loaded.
+        assert_eq!(unload_targets(&loaded, Some("ghost:1b")), vec!["ghost:1b"]);
     }
 
     #[test]

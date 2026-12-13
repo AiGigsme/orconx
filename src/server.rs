@@ -108,7 +108,7 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <div id="ribbondetails" class="box" style="display:none;margin-top:.5rem"></div>
 <h2 id="chat-sec">Chat</h2>
 <p><span id="modeldot" class="dot" title="not loaded"></span><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
-<button id="loadbtn">Load selected model</button> <span id="modelstate" class="small"></span></p>
+<button id="loadbtn">Load selected model</button> <button id="unloadbtn" type="button">Unload selected model</button> <span id="modelstate" class="small"></span></p>
 <p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
 <p><label>Session (saved automatically — clear field for ephemeral): <input id="session" size="24" value="dashboard" placeholder="e.g. rig-work"></label></p>
 <textarea id="prompt" placeholder="Ask the local model…"></textarea>
@@ -220,6 +220,34 @@ document.getElementById("loadbtn").onclick = async ()=>{
   sendBtn.disabled = false;
   load();
 };
+async function unloadModel(model, endpoint, btn){
+  const note = document.getElementById("loadnote");
+  const sendBtn = document.getElementById("send");
+  const loadBtn = document.getElementById("loadbtn");
+  if(btn) btn.disabled = true;
+  sendBtn.disabled = true; loadBtn.disabled = true;
+  if(note) note.textContent = "Unloading…";
+  try{
+    const r = await fetch("/api/unload",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({model: model||null, endpoint: endpoint||null})});
+    const j = await r.json();
+    if(note) note.textContent = r.ok
+      ? `Unloaded: ${(j.unloaded||[]).join(", ")||"nothing was loaded"}`
+      : "unload failed: "+(j.error||r.status);
+  }catch(e){ if(note) note.textContent = "unload failed: "+e; }
+  if(btn) btn.disabled = false;
+  sendBtn.disabled = false; loadBtn.disabled = false;
+  load(); loadXray();
+}
+document.getElementById("unloadbtn").onclick = ()=>{
+  const model = document.getElementById("model").value.trim();
+  unloadModel(model||null, null, document.getElementById("unloadbtn"));
+};
+document.getElementById("xray").addEventListener("click", e=>{
+  const b = e.target.closest("[data-unload]");
+  if(b) unloadModel(b.dataset.unload, b.dataset.endpoint||null, b);
+});
 document.getElementById("send").onclick = async ()=>{
   const btn = document.getElementById("send");
   const out = document.getElementById("reply");
@@ -253,7 +281,7 @@ async function loadXray(){
     }
     if(j.loaded_models && j.loaded_models.length){
       h += `<p><span class="dot dot-on"></span><span class="cat">Loaded models (connected)</span></p>`;
-      j.loaded_models.forEach(m=>{ h += `<div>● ${esc(m.name)} (${esc(m.endpoint)})${m.size_gb?" — "+m.size_gb.toFixed(1)+"GB":""}</div>`; });
+      j.loaded_models.forEach(m=>{ h += `<div>● ${esc(m.name)} (${esc(m.endpoint)})${m.size_gb?" — "+m.size_gb.toFixed(1)+"GB":""} <button data-unload="${esc(m.name)}" data-endpoint="${esc(m.endpoint)}" style="font-size:.75em;padding:.1rem .45rem">Unload</button></div>`; });
     }
     const cats = {};
     (j.processes||[]).forEach(p=>{(cats[p.category]=cats[p.category]||[]).push(p);});
@@ -664,6 +692,41 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                 &json!({"hits": hits.iter().map(|h| json!({"source": h.source, "line": h.line, "score": h.score})).collect::<Vec<_>>() }),
             );
         }
+        ("POST", "/api/unload") => {
+            let value: Value = if req.body.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        json_response(
+                            stream,
+                            502,
+                            &json!({"error": format!("invalid JSON body: {e}")}),
+                        );
+                        return;
+                    }
+                }
+            };
+            let model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let endpoint = value
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            match rig.unload(endpoint.as_deref(), model.as_deref()) {
+                Ok((ep_name, done, errors)) => json_response(
+                    stream,
+                    200,
+                    &json!({"endpoint": ep_name, "unloaded": done, "errors": errors}),
+                ),
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
         ("GET", "/api/xray") => {
             let snap = crate::xray::collect_snapshot(cfg);
             match serde_json::to_value(&snap) {
@@ -731,6 +794,9 @@ mod tests {
         assert!(DASHBOARD.contains("updateModelDot"));
         assert!(DASHBOARD.contains("/api/load"));
         assert!(DASHBOARD.contains("/api/memory"));
+        assert!(DASHBOARD.contains("unloadbtn"));
+        assert!(DASHBOARD.contains("/api/unload"));
+        assert!(DASHBOARD.contains("data-unload"));
     }
 
     #[test]
