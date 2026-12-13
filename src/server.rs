@@ -112,7 +112,7 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <p><span id="modeldot" class="dot" title="not loaded"></span><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
 <button id="loadbtn">Load selected model</button> <span id="modelstate" class="small"></span></p>
 <p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
-<p><label>Session (blank = ephemeral, not saved): <input id="session" size="24" placeholder="e.g. rig-work"></label></p>
+<p><label>Session (saved automatically — clear field for ephemeral): <input id="session" size="24" value="dashboard" placeholder="e.g. rig-work"></label></p>
 <textarea id="prompt" placeholder="Ask the local model…"></textarea>
 <p><button id="send">Send</button></p>
 <div id="reply"></div>
@@ -182,7 +182,7 @@ document.getElementById("send").onclick = async ()=>{
   try{
     const r = await fetch("/api/chat",{method:"POST",
       headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
-      body: JSON.stringify({model: model||null, session: session||null, messages:[{role:"user",content}]})});
+      body: JSON.stringify({model: model||null, session: session, messages:[{role:"user",content}]})});
     const j = await r.json();
     out.textContent = r.ok ? j.reply + (j.session ? `\n\n(saved to memory session "${j.session}")` : "") : ("error: "+(j.error||r.status));
   }catch(e){ out.textContent = "error: "+e; }
@@ -281,6 +281,20 @@ loadMemory();
 setInterval(()=>{ load(); loadXray(); loadMemory(); }, 5000);
 </script>
 </body></html>"##;
+
+/// Persistence-by-default for API/dashboard chat: a missing or null
+/// `session` means the `dashboard` session; an explicit empty string is
+/// the ephemeral opt-out.
+fn resolve_api_session(value: &Value) -> Option<String> {
+    match value.get("session") {
+        None | Some(Value::Null) => Some(crate::memory::DEFAULT_API_SESSION.to_string()),
+        Some(v) => match v.as_str() {
+            Some("") => None,
+            Some(s) => Some(s.to_string()),
+            None => Some(crate::memory::DEFAULT_API_SESSION.to_string()),
+        },
+    }
+}
 
 fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
     // Read request: headers then Content-Length body (cap 1 MiB total).
@@ -393,11 +407,7 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.is_empty());
-            let session_name = value
-                .get("session")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|s| !s.is_empty());
+            let session_name = resolve_api_session(&value);
             let bank = crate::memory::Bank::new();
             let mut history: Vec<ChatMsg> = Vec::new();
             if let Some(name) = &session_name {
@@ -626,6 +636,26 @@ mod tests {
         assert!(DASHBOARD.contains("updateModelDot"));
         assert!(DASHBOARD.contains("/api/load"));
         assert!(DASHBOARD.contains("/api/memory"));
+    }
+
+    #[test]
+    fn api_session_resolution() {
+        use serde_json::json;
+        // Missing or null session -> persist to the dashboard default.
+        assert_eq!(
+            resolve_api_session(&json!({"messages": []})).as_deref(),
+            Some(crate::memory::DEFAULT_API_SESSION)
+        );
+        assert_eq!(
+            resolve_api_session(&json!({"session": null})).as_deref(),
+            Some(crate::memory::DEFAULT_API_SESSION)
+        );
+        // Explicit name kept; empty string is the ephemeral opt-out.
+        assert_eq!(
+            resolve_api_session(&json!({"session": "rig-work"})).as_deref(),
+            Some("rig-work")
+        );
+        assert_eq!(resolve_api_session(&json!({"session": ""})), None);
     }
 
     #[test]

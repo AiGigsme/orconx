@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Session used when CLI `chat` is given no `--session` (persistence by default).
+pub const DEFAULT_CLI_SESSION: &str = "default";
+/// Session used when dashboard/API chat omits `session` (persistence by default).
+pub const DEFAULT_API_SESSION: &str = "dashboard";
+
 pub fn home_dir() -> PathBuf {
     if let Ok(p) = std::env::var("ORCON_HOME") {
         if !p.trim().is_empty() {

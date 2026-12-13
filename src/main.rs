@@ -34,10 +34,12 @@ USAGE:
                                     ~/tools audit (exit 1 on any FAIL). Warn-only: never kills
   orcon models [--endpoint NAME]    list models across reachable endpoints
   orcon status                      compact endpoint + model summary
-  orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [PROMPT...]
+  orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [PROMPT...]
                                     one-shot if PROMPT given, else interactive REPL
                                     REPL commands: /help /models /model [NAME] /system [TEXT] /clear /exit
-                                    --session NAME persists chat history in the memory bank across restarts
+                                    History persists in the memory bank by default
+                                    (session `default`, or NAME); --ephemeral opts out
+                                    opts out for one-off chats
   orcon remember <TEXT...>          append a fact to the portable memory bank (~/.orcon/memory)
   orcon recall [QUERY...]           search the memory bank (no query: most recent facts)
   orcon sessions                    list saved chat sessions in the memory bank
@@ -62,6 +64,7 @@ struct Args {
     model: Option<String>,
     endpoint: Option<String>,
     session: Option<String>,
+    ephemeral: bool,
     host: Option<String>,
     port: Option<u16>,
     tools_dir: Option<PathBuf>,
@@ -77,6 +80,7 @@ fn parse_args() -> Args {
         model: None,
         endpoint: None,
         session: None,
+        ephemeral: false,
         host: None,
         port: None,
         tools_dir: None,
@@ -95,6 +99,7 @@ fn parse_args() -> Args {
             "-m" | "--model" => args.model = value(&mut i),
             "--endpoint" => args.endpoint = value(&mut i),
             "--session" => args.session = value(&mut i),
+            "--ephemeral" => args.ephemeral = true,
             "--host" => args.host = value(&mut i),
             "--port" => args.port = value(&mut i).and_then(|v| v.parse().ok()),
             "--tools-dir" => args.tools_dir = value(&mut i).map(PathBuf::from),
@@ -328,12 +333,26 @@ fn cmd_models(args: &Args) -> i32 {
     0
 }
 
+/// Persistence-by-default resolution for CLI chat: no `--session` means the
+/// `default` session; `--ephemeral` or `--session ""` opts out entirely.
+fn resolve_cli_session(session: Option<&str>, ephemeral: bool) -> Option<String> {
+    if ephemeral {
+        return None;
+    }
+    match session {
+        None => Some(memory::DEFAULT_CLI_SESSION.to_string()),
+        Some("") => None,
+        Some(s) => Some(s.to_string()),
+    }
+}
+
 fn cmd_chat(args: &Args) -> i32 {
     let (cfg, _used) = Config::load();
     let rig = Rig { cfg: &cfg };
     let bank = memory::Bank::new();
+    let effective_session = resolve_cli_session(args.session.as_deref(), args.ephemeral);
     let mut history: Vec<ChatMsg> = Vec::new();
-    if let Some(name) = &args.session {
+    if let Some(name) = &effective_session {
         if let Err(e) = bank.session_path(name) {
             eprintln!("error: {e}");
             return 1;
@@ -356,7 +375,7 @@ fn cmd_chat(args: &Args) -> i32 {
         }
     }
     let persist = |msgs: &[ChatMsg]| {
-        if let Some(name) = &args.session {
+        if let Some(name) = &effective_session {
             if let Err(e) = bank.save_session(name, msgs) {
                 eprintln!("warning: could not persist session: {e}");
             }
@@ -510,7 +529,7 @@ fn cmd_sessions() -> i32 {
     let bank = memory::Bank::new();
     let sessions = bank.list_sessions();
     if sessions.is_empty() {
-        println!("(no saved sessions — use: orcon chat --session NAME \"...\")");
+        println!("(no saved sessions yet — chat once and the `default` session appears here)");
         return 0;
     }
     for s in sessions {
@@ -580,4 +599,27 @@ fn run() -> i32 {
 
 fn main() {
     std::process::exit(run());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_session_resolution() {
+        // No flags: persist to the default session.
+        assert_eq!(
+            resolve_cli_session(None, false).as_deref(),
+            Some(memory::DEFAULT_CLI_SESSION)
+        );
+        // Explicit name wins.
+        assert_eq!(
+            resolve_cli_session(Some("rig-work"), false).as_deref(),
+            Some("rig-work")
+        );
+        // Opt-outs: --ephemeral, or an empty --session value.
+        assert_eq!(resolve_cli_session(None, true), None);
+        assert_eq!(resolve_cli_session(Some("rig-work"), true), None);
+        assert_eq!(resolve_cli_session(Some(""), false), None);
+    }
 }

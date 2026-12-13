@@ -549,8 +549,9 @@ pub fn run_doctor(
         checks.push(Check::new(
             "memory bank",
             Status::Warn,
-            "no memory bank yet — chat history is ephemeral across restarts until \
-             `orcon remember …` or `orcon chat --session NAME` persists it (under ~/.orcon/memory)"
+            "no memory bank yet — chats persist to the default session automatically \
+             (CLI `default`, dashboard/API `dashboard`) from the first exchange; \
+             `--ephemeral`/empty session opts out (bank under ~/.orcon/memory)"
                 .to_string(),
         ));
     }

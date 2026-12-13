@@ -36,22 +36,26 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | `orcon doctor [--tools-dir DIR] [--fit GB]` | PASS/WARN/FAIL checks: config, endpoints, models, loaded models, **RAM headroom** (total/resident/free/available/swap, loaded-model GB, top resident processes; `--fit GB` answers "will a GB-gigabyte model fit alongside current residents?"), serve-port bind, and the legacy `~/tools` audit (level score staleness, jobs file validity, knowledge memory, authorize ledger, results log). Exit 1 if any FAIL. Warn-only: doctor never kills anything |
 | `orcon models [--endpoint NAME]` | List models across reachable endpoints (name, endpoint, size) |
 | `orcon status` | Compact endpoint health + model/loaded summary |
-| `orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. Without `--session`, history is in-session only; with it, history persists in the memory bank across restarts |
+| `orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. **History persists by default** in the `default` session (or `--session NAME`); `--ephemeral` (or `--session ""`) opts out |
 | `orcon remember <TEXT...>` | Append a timestamped fact to the memory bank |
 | `orcon recall [QUERY...]` | Search the memory bank (facts + saved sessions); no query = most recent facts |
 | `orcon sessions` | List saved chat sessions (name, message count, updated) |
 | `orcon xray` (alias `monitor`) | Behind-the-curtain monitor: categorized processes (LLM runtimes, agent runtimes like Hermes/OpenClaw, rig apps, local servers + ports), RAM, launch agents, cron, endpoints, loaded models |
-| `orcon serve [--host H] [--port N]` | Admin dashboard at `/`: rig status, **live X-Ray panel** (auto-refresh 5s, identical processes grouped), **Memory bank panel** (recent facts, saved sessions, Remember/Recall boxes), chat with model dropdown + Load button + optional persistent `--session`. JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `GET /api/memory`, `POST /api/load`, `POST /api/remember`, `POST /api/recall`, `POST /api/chat {"model":…,"endpoint":…,"session":…,"messages":[…]}`; `GET /healthz`. Thread per connection — a long cold model load no longer freezes the page. Unknown-model note: "loaded: none" is normal — Ollama loads on first chat/`/api/load` and unloads after ~5 min idle |
+| `orcon serve [--host H] [--port N]` | Admin dashboard at `/`: rig status, **live X-Ray panel** (auto-refresh 5s, identical processes grouped), **Memory bank panel** (recent facts, saved sessions, Remember/Recall boxes), chat with model dropdown + Load button + session field (prefilled `dashboard` — chats save by default; clear it for ephemeral). JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `GET /api/memory`, `POST /api/load`, `POST /api/remember`, `POST /api/recall`, `POST /api/chat {"model":…,"endpoint":…,"session":…,"messages":[…]}`; `GET /healthz`. Thread per connection — a long cold model load no longer freezes the page. Unknown-model note: "loaded: none" is normal — Ollama loads on first chat/`/api/load` and unloads after ~5 min idle |
 
 ## Memory bank (persistence without restarting from scratch)
 
 Chat history and facts persist under `$ORCON_HOME/memory/` (default `~/.orcon/memory/`):
-`facts.md` (appended by `orcon remember`) and `sessions/<name>.json` (written by
-`orcon chat --session NAME` after every exchange; resumed automatically next time that
-session is named). Point `ORCON_HOME` at any folder — a synced dir, an external drive —
-and the config, sessions, and facts travel with the rig. No database, no server.
-`orcon doctor` reports bank status (facts/sessions counts; WARN while the bank is still
-empty and chats are ephemeral). This replaces the fragile terminal-era chain
+`facts.md` (appended by `orcon remember`) and `sessions/<name>.json` (written after
+every exchange). **Persistence is on by default:** CLI chat with no `--session` saves to
+`default`, dashboard/API chat with no `session` saves to `dashboard` — resumed
+automatically next time. Opt out per-chat with `--ephemeral` / `--session ""` (CLI) or an
+empty session field/string (dashboard/API), so a quick question never silently vanishes
+from memory by accident — and never lands there by accident either. Point `ORCON_HOME`
+at any folder — a synced dir, an external drive — and the config, sessions, and facts
+travel with the rig. No database, no server.
+`orcon doctor` reports bank status (facts/sessions counts; WARN only while the bank has
+never been written to). This replaces the fragile terminal-era chain
 (`session_carryover.json` + scheduler jobs + heartbeat state files) with plain files the
 binary reads and writes itself; the legacy audit in `doctor` still reports that stack's
 health without depending on it.
