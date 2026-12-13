@@ -1,4 +1,4 @@
-//! `orcon doctor`: rig health (endpoints, models, port) plus an audit of
+//! `orconx doctor`: rig health (endpoints, models, port) plus an audit of
 //! the legacy `~/tools` self-improvement stack this app succeeds —
 //! level scoring state, the jobs file, knowledge/memory files, and the
 //! authorize ledger. Read-only; doctor never repairs or deletes anything.
@@ -99,7 +99,7 @@ pub fn audit_tools_dir(dir: &Path) -> Vec<Check> {
         Ok(meta) if meta.len() == 0 => checks.push(Check::new(
             "legacy jobs file",
             Status::Fail,
-            "jobs.json is empty (0 bytes) — legacy level.py crashes on this; OrCon does not read it",
+            "jobs.json is empty (0 bytes) — legacy level.py crashes on this; OrConX does not read it",
         )),
         Ok(_) => match std::fs::read_to_string(&jobs_path) {
             Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
@@ -156,7 +156,7 @@ pub fn audit_tools_dir(dir: &Path) -> Vec<Check> {
             "legacy authorize ledger",
             Status::Pass,
             format!(
-                "authorize.json present ({} bytes; OrCon never reads grant contents)",
+                "authorize.json present ({} bytes; OrConX never reads grant contents)",
                 meta.len()
             ),
         )),
@@ -397,7 +397,7 @@ pub fn run_doctor(
         None => checks.push(Check::new(
             "config file",
             Status::Warn,
-            "no config file found — built-in defaults in use; run `orcon init`",
+            "no config file found — built-in defaults in use; run `orconx init`",
         )),
     }
 
@@ -517,7 +517,7 @@ pub fn run_doctor(
         )),
     }
 
-    // Serve-port bind probe (bind then release; proves `orcon serve` can start).
+    // Serve-port bind probe (bind then release; proves `orconx serve` can start).
     match std::net::TcpListener::bind(("127.0.0.1", serve_port)) {
         Ok(_) => checks.push(Check::new(
             "serve port free",
@@ -527,7 +527,9 @@ pub fn run_doctor(
         Err(e) => checks.push(Check::new(
             "serve port free",
             Status::Warn,
-            format!("127.0.0.1:{serve_port} unavailable: {e} (another orcon serve may be running)"),
+            format!(
+                "127.0.0.1:{serve_port} unavailable: {e} (another orconx serve may be running)"
+            ),
         )),
     }
 
@@ -552,7 +554,7 @@ pub fn run_doctor(
             Status::Warn,
             "no memory bank yet — chats persist to the default session automatically \
              (CLI `default`, dashboard/API `dashboard`) from the first exchange; \
-             `--ephemeral`/empty session opts out (bank under ~/.orcon/memory)"
+             `--ephemeral`/empty session opts out (bank under ~/.orconx/memory)"
                 .to_string(),
         ));
     }

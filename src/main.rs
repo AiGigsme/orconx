@@ -1,13 +1,13 @@
-//! OrCon — portable orchestrator/constructor admin tool for any rig:
+//! OrConX — portable orchestrator/constructor admin tool for any rig:
 //! any Ollama, or any OpenAI-compatible local LLM endpoint (LM Studio,
 //! llama.cpp server, vLLM, hosted APIs via env-var keys).
 //!
-//!   orcon init     probe the rig, write a config, pick a default model
-//!   orcon doctor   endpoint health + legacy ~/tools stack audit
-//!   orcon models   list models across reachable endpoints
-//!   orcon status   compact health + model summary
-//!   orcon chat     REPL / one-shot chat against the rig
-//!   orcon serve    localhost admin dashboard + JSON API (chat included)
+//!   orconx init     probe the rig, write a config, pick a default model
+//!   orconx doctor   endpoint health + legacy ~/tools stack audit
+//!   orconx models   list models across reachable endpoints
+//!   orconx status   compact health + model summary
+//!   orconx chat     REPL / one-shot chat against the rig
+//!   orconx serve    localhost admin dashboard + JSON API (chat included)
 
 mod config;
 mod doctor;
@@ -24,45 +24,56 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 const USAGE: &str = "\
-OrCon — orchestrator/constructor for any Ollama / local-LLM rig
+OrConX — X-ray vision for your local AI rig (orchestrator/constructor for any Ollama / local-LLM endpoint)
+
+QUICK START (Ollama + a small reliable model, a few terminal lines):
+  ollama pull qwen3:8b            # small reliable model (~5GB, fits most rigs)
+  orconx init --force              # detect endpoints, write config, pick a fitting default
+  orconx doctor --fit 8            # verify rig + RAM fit
+  orconx chat -m qwen3:8b 'hello'  # or just: orconx chat
+  orconx serve                     # dashboard at http://127.0.0.1:8788
+  (No Ollama yet? brew install ollama — or curl -fsSL https://ollama.com/install.sh | sh — then run: ollama serve)
 
 USAGE:
-  orcon init [--force]              probe endpoints, write config, pick a default model
-  orcon doctor [--tools-dir DIR] [--fit GB]
+  orconx init [--force]              probe endpoints, write config, pick a default model
+  orconx doctor [--tools-dir DIR] [--fit GB]
                                     rig health (incl. RAM headroom; --fit checks whether a
                                     model of GB gigabytes fits current residents) + legacy
                                     ~/tools audit (exit 1 on any FAIL). Warn-only: never kills
-  orcon models [--endpoint NAME]    list models across reachable endpoints
-  orcon status                      compact endpoint + model summary
-  orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [PROMPT...]
+  orconx models [--endpoint NAME]    list models across reachable endpoints
+  orconx status                      compact endpoint + model summary
+  orconx chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [PROMPT...]
                                     one-shot if PROMPT given, else interactive REPL
                                     REPL commands: /help /models /model [NAME] /system [TEXT] /clear /exit
                                     History persists in the memory bank by default
                                     (session `default`, or NAME); --ephemeral opts out
                                     for one-off chats
-  orcon unload [-m MODEL] [--endpoint NAME]
+  orconx unload [-m MODEL] [--endpoint NAME]
                                     unload a model from memory (Ollama keep_alive=0);
                                     with no model, unloads every loaded model on the endpoint
-  orcon remember <TEXT...>          append a fact to the portable memory bank (~/.orcon/memory)
-  orcon recall [QUERY...]           search the memory bank (facts + tasks + sessions)
-  orcon log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]...
+  orconx agent stop|start <LABEL>    start/stop a user launch agent directly (launchctl
+                                    load/unload; see `orconx xray` for labels + what they are)
+  orconx remember <TEXT...>          append a fact to the portable memory bank (~/.orconx/memory)
+  orconx recall [QUERY...]           search the memory bank (facts + tasks + sessions)
+  orconx log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]...
                                     store a small task-oriented memory entry for rebuilds
                                     (also auto-created, distilled, from persisted chats)
-  orcon tasks [QUERY...]            list task-memory entries (compact bullets)
-  orcon task <N>                    show full task entry N
-  orcon sessions                    list saved chat sessions in the memory bank
-  orcon xray                        behind-the-curtain monitor: LLM/agent processes, ports,
+  orconx tasks [QUERY...]            list task-memory entries (compact bullets)
+  orconx task <N>                    show full task entry N
+  orconx sessions                    list saved chat sessions in the memory bank
+  orconx xray                        behind-the-curtain monitor: LLM/agent processes, ports,
                                     RAM, launch agents, cron (also at serve dashboard + /api/xray)
-  orcon serve [--host H] [--port N] admin dashboard + API (default 127.0.0.1:8788)
+  orconx serve [--host H] [--port N] admin dashboard + API (default 127.0.0.1:8788)
 
 ENV:
   OLLAMA_HOST           Ollama base URL or host:port (default http://127.0.0.1:11434)
-  ORCON_CONFIG          config file path (default ~/.orcon/config.json)
+  ORCONX_CONFIG         config file path (default ~/.orconx/config.json)
   ORCON_TOOLS_DIR       legacy tools dir for doctor audit (default ~/tools)
-  ORCON_HOST/ORCON_PORT serve bind overrides
-  ORCON_TOKEN           token required for serve (x-orcon-token header); required to bind non-loopback
-  ORCON_HOME            home for config + memory bank (default ~/.orcon); point it at a
+  ORCONX_HOST/ORCONX_PORT serve bind overrides
+  ORCONX_TOKEN          token required for serve (x-orcon-token header); required to bind non-loopback
+  ORCONX_HOME           home for config + memory bank (default ~/.orconx); point it at a
                         portable folder to carry sessions and facts between rigs
+  (Legacy ORCON_CONFIG / ORCON_HOME / ORCON_HOST / ORCON_PORT / ORCON_TOKEN still work as aliases.)
 
 Config files name env vars for API keys — secret values are never stored or printed.
 ";
@@ -226,9 +237,9 @@ fn cmd_init(force: bool) -> i32 {
             println!("default endpoint: {}", default_endpoint.unwrap_or_default());
             match &default_model {
                 Some(m) => println!("default model:    {m}"),
-                None => println!("default model:    (none picked — pull one, e.g. `ollama pull qwen3:8b`, then `orcon init --force`)"),
+                None => println!("default model:    (none picked — pull one, e.g. `ollama pull qwen3:8b`, then `orconx init --force`)"),
             }
-            println!("next: orcon doctor   ·   orcon chat   ·   orcon serve");
+            println!("next: orconx doctor   ·   orconx chat   ·   orconx serve");
             0
         }
         Err(e) => {
@@ -246,11 +257,7 @@ fn cmd_doctor(args: &Args) -> i32 {
         .unwrap_or_else(doctor::default_tools_dir);
     let port = args
         .port
-        .or_else(|| {
-            std::env::var("ORCON_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
+        .or_else(|| env_first(&["ORCONX_PORT", "ORCON_PORT"]).and_then(|v| v.parse().ok()))
         .unwrap_or(8788);
     let checks = doctor::run_doctor(&cfg, used.as_deref(), &tools_dir, port, args.fit_gb);
     let mut fails = 0;
@@ -541,7 +548,7 @@ fn cmd_log_task(args: &Args) -> i32 {
     }
     if title.is_empty() && request.is_empty() && results.is_empty() {
         eprintln!(
-            "usage: orcon log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]..."
+            "usage: orconx log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]..."
         );
         return 1;
     }
@@ -606,7 +613,7 @@ fn cmd_tasks(args: &Args) -> i32 {
         .collect();
     if filtered.is_empty() {
         println!(
-            "(no task entries match — log one with: orcon log-task <TITLE> --result <bullet>)"
+            "(no task entries match — log one with: orconx log-task <TITLE> --result <bullet>)"
         );
         return 0;
     }
@@ -619,7 +626,7 @@ fn cmd_tasks(args: &Args) -> i32 {
 
 fn cmd_task_show(args: &Args) -> i32 {
     let Some(n_s) = args.positionals.first() else {
-        eprintln!("usage: orcon task <N>  (see: orcon tasks)");
+        eprintln!("usage: orconx task <N>  (see: orconx tasks)");
         return 1;
     };
     let Ok(n) = n_s.parse::<usize>() else {
@@ -670,10 +677,27 @@ fn cmd_unload(args: &Args) -> i32 {
     }
 }
 
+fn cmd_agent(args: &Args) -> i32 {
+    let (Some(action), Some(label)) = (args.positionals.first(), args.positionals.get(1)) else {
+        eprintln!("usage: orconx agent stop|start <LABEL>  (see: orconx xray)");
+        return 1;
+    };
+    match xray::agent_action(label, action) {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
 fn cmd_remember(args: &Args) -> i32 {
     let text = args.positionals.join(" ");
     if text.trim().is_empty() {
-        eprintln!("usage: orcon remember <text to store in the memory bank>");
+        eprintln!("usage: orconx remember <text to store in the memory bank>");
         return 1;
     }
     let bank = memory::Bank::new();
@@ -699,7 +723,7 @@ fn cmd_recall(args: &Args) -> i32 {
     let hits = bank.recall(query.as_deref());
     if hits.is_empty() {
         if query.is_none() {
-            println!("(memory bank is empty — try: orcon remember \"...\")");
+            println!("(memory bank is empty — try: orconx remember \"...\")");
         } else {
             println!("(no matches in the memory bank)");
         }
@@ -729,22 +753,26 @@ fn cmd_sessions() -> i32 {
     0
 }
 
+/// First set env var among `names` (primary ORCONX_* then legacy ORCON_* alias).
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|n| std::env::var(n).ok())
+        .filter(|v| !v.trim().is_empty())
+}
+
 fn cmd_serve(args: &Args) -> i32 {
     let (cfg, _used) = Config::load();
     let host = args
         .host
         .clone()
-        .or_else(|| std::env::var("ORCON_HOST").ok())
+        .or_else(|| env_first(&["ORCONX_HOST", "ORCON_HOST"]))
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let port = args
         .port
-        .or_else(|| {
-            std::env::var("ORCON_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
+        .or_else(|| env_first(&["ORCONX_PORT", "ORCON_PORT"]).and_then(|v| v.parse().ok()))
         .unwrap_or(8788);
-    let token = std::env::var("ORCON_TOKEN").ok().filter(|t| !t.is_empty());
+    let token = env_first(&["ORCONX_TOKEN", "ORCON_TOKEN"]);
     match server::serve(cfg, &host, port, token) {
         Ok(()) => 0,
         Err(e) => {
@@ -767,6 +795,7 @@ fn run() -> i32 {
         "models" => cmd_models(&args),
         "chat" => cmd_chat(&args),
         "unload" => cmd_unload(&args),
+        "agent" => cmd_agent(&args),
         "log-task" => cmd_log_task(&args),
         "tasks" => cmd_tasks(&args),
         "task" => cmd_task_show(&args),

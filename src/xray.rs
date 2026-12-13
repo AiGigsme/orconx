@@ -40,7 +40,8 @@ pub fn categorize(comm: &str) -> Option<(&'static str, String)> {
     } else if has("opencode") {
         Some(("This app", "OpenCode".to_string()))
     } else if has("orcon") {
-        Some(("This rig", "OrCon".to_string()))
+        // Matches both `orconx` (current) and legacy `orcon` binary paths.
+        Some(("This rig", "OrConX".to_string()))
     } else if has("mcprs") || has("grok-connect") {
         Some(("Rig apps", "MCPrs daemon".to_string()))
     } else if has("dotdna") {
@@ -60,6 +61,211 @@ pub fn categorize(comm: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// Human guidance for one process: what it is, how to end it safely, and
+/// the launchd label that controls it (when OrConX can stop/start it directly).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcGuide {
+    pub what: String,
+    pub stop: Vec<String>,
+    pub agent_label: Option<String>,
+}
+
+pub fn guide_for(category: &str, label: &str, detail: &str) -> ProcGuide {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    match label {
+        "Ollama llama-server" => ProcGuide {
+            what: "Ollama's model-runner process for a currently loaded model. It exists only while a model is loaded in RAM.".into(),
+            stop: s(&[
+                "Unload the model — X-Ray Loaded list Unload button, dashboard Unload, or: orconx unload -m <model>",
+                "Don't kill -9 it: the parent Ollama server owns and manages it",
+            ]),
+            agent_label: None,
+        },
+        "Ollama" => ProcGuide {
+            what: "The Ollama server itself (listens on :11434 by default). It loads/unloads models on request and stays up between chats.".into(),
+            stop: s(&[
+                "Unload its models first (Unload button / orconx unload)",
+                "Then quit the Ollama app, or Ctrl-C the terminal running `ollama serve`",
+            ]),
+            agent_label: None,
+        },
+        "Hermes" => ProcGuide {
+            what: "Hermes agent gateway, kept alive by launchd (ai.hermes.gateway). A separate agent runtime from OrConX/OpenCode.".into(),
+            stop: s(&[
+                "Stop agent button below / in the Launch agents list (runs launchctl unload)",
+                "Terminal: orconx agent stop ai.hermes.gateway",
+                "Restart it: orconx agent start ai.hermes.gateway",
+            ]),
+            agent_label: Some("ai.hermes.gateway".to_string()),
+        },
+        "OpenClaw" => ProcGuide {
+            what: "OpenClaw agent gateway, kept alive by launchd (ai.openclaw.gateway), listening on its gateway ports (18789/18791…).".into(),
+            stop: s(&[
+                "Stop agent button below / in the Launch agents list",
+                "Terminal: orconx agent stop ai.openclaw.gateway",
+                "Restart it: orconx agent start ai.openclaw.gateway",
+            ]),
+            agent_label: Some("ai.openclaw.gateway".to_string()),
+        },
+        "MCPrs daemon" => ProcGuide {
+            what: "MCPrs bot daemon (demo mode), kept alive by launchd (com.grokconnectbot.demo).".into(),
+            stop: s(&[
+                "Stop agent button below / in the Launch agents list",
+                "Terminal: orconx agent stop com.grokconnectbot.demo",
+            ]),
+            agent_label: Some("com.grokconnectbot.demo".to_string()),
+        },
+        "OpenCode" => ProcGuide {
+            what: "OpenCode desktop app process — the harness running this session. Many rows are its helpers/renderers.".into(),
+            stop: s(&[
+                "Don't terminate it from X-Ray: that ends your OpenCode session",
+                "Quit OpenCode normally (Cmd-Q) when you're done with it",
+            ]),
+            agent_label: None,
+        },
+        "OrConX" => ProcGuide {
+            what: "This OrConX serve process — the dashboard you're looking at.".into(),
+            stop: s(&[
+                "Ctrl-C in the terminal running `orconx serve`, or kill its PID",
+                "The dashboard goes away; your rig, models, and memory bank are unaffected",
+            ]),
+            agent_label: None,
+        },
+        "DotDNA" => ProcGuide {
+            what: "DotDNA server process (its own auditable agent-fence daemon, usually :8787).".into(),
+            stop: s(&["Ctrl-C the terminal running `dotdna serve`"]),
+            agent_label: None,
+        },
+        "C0fi" => ProcGuide {
+            what: "C0fi local engine (c0fi_server.py, usually :8790) paired with the C0fi single-file app.".into(),
+            stop: s(&[
+                "Ctrl-C the ./start.sh terminal, or: pkill -f c0fi_server.py",
+            ]),
+            agent_label: None,
+        },
+        _ if label.starts_with("server.js") => {
+            let agent = if label.contains("training-platform") {
+                Some("com.trainingplatform.server".to_string())
+            } else {
+                None
+            };
+            ProcGuide {
+                what: format!("Local Node/bun server process{}. Detail: {detail}", if label.contains("training-platform") { " (training-platform, HTTPS :8443, launchd-managed)" } else { "" }),
+                stop: if agent.is_some() {
+                    s(&[
+                        "Stop agent button below / in the Launch agents list",
+                        "Terminal: orconx agent stop com.trainingplatform.server",
+                    ])
+                } else {
+                    s(&["Ctrl-C its terminal, or kill by port: lsof -ti :<port> | xargs kill"])
+                },
+                agent_label: agent,
+            }
+        }
+        _ if label.starts_with("Magnitude") => ProcGuide {
+            what: "Magnitude inference app/service processes. Magnitude manages its own models separately from Ollama; OrConX only observes them.".into(),
+            stop: s(&[
+                "Quit the Magnitude app, or unload the model inside Magnitude",
+                "OrConX has no unload control for Magnitude (different runtime)",
+            ]),
+            agent_label: None,
+        },
+        _ if category == "LLM runtime" => ProcGuide {
+            what: "A local LLM runtime process. It serves whichever model is currently loaded.".into(),
+            stop: s(&[
+                "Unload the model (Loaded list above / orconx unload) where supported",
+                "Otherwise quit the owning app (its UI/terminal owns the lifecycle)",
+            ]),
+            agent_label: None,
+        },
+        _ if category == "Agent runtime" => ProcGuide {
+            what: "A background agent runtime/gateway process.".into(),
+            stop: s(&["Find its launch agent in the list below and use Stop, or quit the owning app"]),
+            agent_label: None,
+        },
+        _ => ProcGuide {
+            what: format!("{label} process (category: {category})."),
+            stop: s(&["End it from the owning app normally (quit its window, or Ctrl-C its serve/run terminal)"]),
+            agent_label: None,
+        },
+    }
+}
+
+/// What a known launch agent is (for X-Ray agent rows + info panel).
+pub fn agent_guide(label: &str) -> String {
+    match label {
+        "ai.hermes.gateway" => "Hermes agent gateway service",
+        "ai.openclaw.gateway" => "OpenClaw agent gateway service",
+        "com.grokconnectbot.demo" => "MCPrs bot daemon (demo mode)",
+        "com.trainingplatform.server" => "training-platform HTTPS server (:8443)",
+        "com.trainingplatform.certrenew" => "training-platform certificate renewal job",
+        "ai.c0fi.heartbeat" => "Legacy ~/tools scheduler tick (every 6h)",
+        "ai.c0fi.level-probe" => "Legacy level.py capability probe (scheduled)",
+        "ai.c0fi.gap-research" => "Legacy level.py daily/gap-research job",
+        "ai.c0fi.lint-gate" => "Legacy scheduler watch job",
+        "ai.c0fi.cache-prune" => "Legacy weekly webkit-cache prune",
+        "ai.c0fi.keepalive-watch" => "Legacy keepalive watcher (every 15m)",
+        "ai.c0fi.weekly-review" => "Legacy weekly review delegate job",
+        "ai.c0fi.memory-guard" => {
+            "RETIRED RAM guard: auto-killed competing Ollama models to protect retired Magnitude; unloaded 2026-12-13 (plist kept)"
+        }
+        _ if label.starts_with("ai.c0fi.") => "Legacy ~/tools scheduled job",
+        _ if label.contains("orconx") => "OrConX service",
+        _ => "User launch agent",
+    }
+    .to_string()
+}
+
+/// Start/stop a user launch agent directly (launchctl load/unload of its
+/// plist). The label must be one X-Ray actually found — no arbitrary
+/// commands ever reach launchctl.
+pub fn agent_action(label: &str, action: &str) -> Result<String, String> {
+    if !matches!(action, "stop" | "start") {
+        return Err(format!("unknown agent action '{action}' (stop|start)"));
+    }
+    let known = collect_agents();
+    if !known.iter().any(|a| a.label == label) {
+        let names: Vec<&str> = known.iter().map(|a| a.label.as_str()).collect();
+        return Err(format!(
+            "unknown agent '{label}' (known: {})",
+            names.join(", ")
+        ));
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let plist = std::path::Path::new(&home)
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist"));
+    if !plist.exists() {
+        return Err(format!("plist not found: {}", plist.display()));
+    }
+    let verb = if action == "stop" { "unload" } else { "load" };
+    let out = std::process::Command::new("launchctl")
+        .arg(verb)
+        .arg(&plist)
+        .output()
+        .map_err(|e| format!("run launchctl {verb}: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if !out.status.success() {
+        return Err(format!("launchctl {verb} {label} failed: {text}"));
+    }
+    let done = if action == "stop" {
+        "stopped"
+    } else {
+        "started"
+    };
+    Ok(if text.is_empty() {
+        format!("{done} {label}")
+    } else {
+        format!("{done} {label}: {text}")
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -70,6 +276,7 @@ pub struct ProcInfo {
     pub started: String,
     pub ports: Vec<u16>,
     pub detail: String,
+    pub guide: ProcGuide,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +286,7 @@ pub struct AgentInfo {
     pub state: String,
     pub pid: Option<u32>,
     pub last_exit: Option<i32>,
+    pub guide: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,7 +435,7 @@ fn agent_relevant(label: &str) -> bool {
     label.starts_with("ai.")
         || label.starts_with("com.grokconnectbot")
         || label.starts_with("com.trainingplatform")
-        || label.contains("orcon")
+        || label.contains("orconx")
 }
 
 fn cwd_of(pid: u32) -> Option<String> {
@@ -290,6 +498,7 @@ pub fn collect_processes() -> Vec<ProcInfo> {
                 detail = format!("{comm} [cwd {cwd}]");
             }
         }
+        let guide = guide_for(category, &label, &detail);
         out.push(ProcInfo {
             pid,
             label,
@@ -299,6 +508,7 @@ pub fn collect_processes() -> Vec<ProcInfo> {
             started: started_map.get(&pid).cloned().unwrap_or_default(),
             ports: ports_map.get(&pid).cloned().unwrap_or_default(),
             detail,
+            guide,
         });
     }
     out.sort_by(|a, b| {
@@ -336,23 +546,28 @@ pub fn collect_agents() -> Vec<AgentInfo> {
     labels.dedup();
     labels
         .into_iter()
-        .map(|label| match loaded.get(&label) {
-            Some((pid, status)) => AgentInfo {
-                label,
-                state: if pid.is_some() {
-                    "running".to_string()
-                } else {
-                    "loaded".to_string()
+        .map(|label| {
+            let guide = agent_guide(&label);
+            match loaded.get(&label) {
+                Some((pid, status)) => AgentInfo {
+                    label,
+                    state: if pid.is_some() {
+                        "running".to_string()
+                    } else {
+                        "loaded".to_string()
+                    },
+                    pid: *pid,
+                    last_exit: Some(*status),
+                    guide,
                 },
-                pid: *pid,
-                last_exit: Some(*status),
-            },
-            None => AgentInfo {
-                label,
-                state: "not loaded".to_string(),
-                pid: None,
-                last_exit: None,
-            },
+                None => AgentInfo {
+                    label,
+                    state: "not loaded".to_string(),
+                    pid: None,
+                    last_exit: None,
+                    guide,
+                },
+            }
         })
         .collect()
 }
@@ -401,7 +616,7 @@ fn bar(value: f64, max: f64, width: usize) -> String {
 pub fn render_terminal(snap: &XraySnapshot) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "OrCon X-Ray — behind the curtain ({})\n",
+        "OrConX X-Ray — behind the curtain ({})\n",
         snap.generated_at
     ));
     if let Some(ram) = &snap.ram {
@@ -461,6 +676,9 @@ pub fn render_terminal(snap: &XraySnapshot) -> String {
                 bar(p.rss_gb, max_rss, 14)
             ));
         }
+    }
+    if !snap.processes.is_empty() {
+        out.push_str("\nⓘ Dashboard X-Ray: click ⓘ on any item for what it is, safe stop steps, and direct Stop/Unload actions.\n");
     }
     if !snap.loaded_models.is_empty() {
         out.push_str("\nLoaded LLM models:\n");
@@ -605,6 +823,7 @@ mod tests {
                     started: "Sun Dec 13 09:00:00 2026".to_string(),
                     ports: vec![11434],
                     detail: "llama-server".to_string(),
+                    guide: guide_for("LLM runtime", "Ollama llama-server", "llama-server"),
                 },
                 ProcInfo {
                     pid: 2,
@@ -615,6 +834,7 @@ mod tests {
                     started: String::new(),
                     ports: vec![],
                     detail: "hermes".to_string(),
+                    guide: guide_for("Agent runtime", "Hermes", "hermes"),
                 },
             ],
             agents: vec![AgentInfo {
@@ -622,6 +842,7 @@ mod tests {
                 state: "running".to_string(),
                 pid: Some(872),
                 last_exit: Some(0),
+                guide: agent_guide("ai.hermes.gateway"),
             }],
             cron: vec!["0 8 * * * python3 level.py daily".to_string()],
             endpoints: vec![],
@@ -639,5 +860,35 @@ mod tests {
         assert!(out.contains("ai.hermes.gateway"));
         assert!(out.contains("qwen3:8b"));
         assert!(out.contains("level.py daily"));
+        assert!(
+            out.contains("click ⓘ"),
+            "terminal render should point at dashboard info"
+        );
+    }
+
+    #[test]
+    fn guides_cover_stop_paths() {
+        let hermes = guide_for("Agent runtime", "Hermes", "hermes");
+        assert_eq!(hermes.agent_label.as_deref(), Some("ai.hermes.gateway"));
+        assert!(hermes.stop.iter().any(|s| s.contains("orconx agent stop")));
+        let llama = guide_for("LLM runtime", "Ollama llama-server", "llama-server");
+        assert!(llama.what.contains("model-runner"));
+        assert!(llama.stop.iter().any(|s| s.contains("orconx unload")));
+        assert_eq!(llama.agent_label, None);
+        let oc = guide_for("This app", "OpenCode", "opencode");
+        assert!(oc.stop.iter().any(|s| s.contains("Don't terminate")));
+        let train = guide_for(
+            "Local servers",
+            "server.js (training-platform)",
+            "bun server.js",
+        );
+        assert_eq!(
+            train.agent_label.as_deref(),
+            Some("com.trainingplatform.server")
+        );
+        assert!(agent_guide("ai.c0fi.memory-guard").contains("RETIRED"));
+        // Unknown labels are refused before any launchctl call.
+        assert!(agent_action("com.example.definitely-not-real", "stop").is_err());
+        assert!(agent_action("ai.hermes.gateway", "explode").is_err());
     }
 }

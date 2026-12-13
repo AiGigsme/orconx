@@ -1,4 +1,8 @@
-# Audit: the legacy `~/tools` stack OrCon succeeds
+# Audit: the legacy `~/tools` stack OrConX succeeds
+
+> Renamed OrCon → **OrConX** on 2026-12-13 (v0.11.0): package/binary/repo `orconx`,
+> home `~/.orconx` with `~/.orcon` fallback for pre-rename installs, legacy `ORCON_*`
+> env vars still honored as aliases. Historical "OrCon" below refers to the same tool.
 
 Audited 2026-12-13 on this machine. Context: in the terminal-OpenCode era, `~/tools` was a
 hand-built "better harness" — persistent memory across restarts, capability self-scoring,

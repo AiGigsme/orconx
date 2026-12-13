@@ -1,4 +1,4 @@
-//! `orcon serve`: single-threaded stdlib HTTP admin server.
+//! `orconx serve`: single-threaded stdlib HTTP admin server.
 //!
 //! Dashboard at `/`, JSON API under `/api/*`, `POST /api/chat` for browser
 //! chat. Binds loopback by default; a non-loopback bind without
@@ -73,7 +73,7 @@ fn json_response(stream: &mut TcpStream, status: u16, value: &Value) {
 
 const DASHBOARD: &str = r##"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<title>OrCon</title>
+<title>OrConX</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:760px;padding:0 1rem;background:#111;color:#eee}
@@ -95,8 +95,8 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 .ribbon{position:sticky;top:.5rem;z-index:10;background:#1c1c1c;border:1px solid #444;border-radius:10px;padding:.6rem .9rem;display:flex;flex-wrap:wrap;gap:.4rem 1.1rem;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.5)}
 .ribbon button{padding:.3rem .7rem}
 </style></head><body>
-<h1>OrCon</h1>
-<p>Orchestrator / constructor admin for your local LLM rig.</p>
+<h1>OrConX</h1>
+<p>X-ray vision for your local AI rig — every model, gateway, daemon and heartbeat, with chat, task memory, and safe stop controls.</p>
 <nav><a href="#chat-sec">Chat</a><a href="#xray-sec">X-Ray</a><a href="#memory-sec">Memory bank</a></nav>
 <div class="ribbon" id="ribbon">
 <span><span id="ribbon-ep-dot" class="dot"></span><span id="ribbon-ep">endpoint…</span></span>
@@ -106,6 +106,17 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <button id="ribbontoggle" type="button">Details ▾</button>
 </div>
 <div id="ribbondetails" class="box" style="display:none;margin-top:.5rem"></div>
+<details style="margin-top:.5rem"><summary><span class="cat">Quick start — load Ollama + a small reliable model (terminal)</span></summary>
+<pre class="box"># 1) Ollama set up and running? (missing? brew install ollama, or curl -fsSL https://ollama.com/install.sh | sh — then run: ollama serve)
+ollama --version
+# 2) Pull a small reliable model (~5GB, fits most rigs)
+ollama pull qwen3:8b
+# 3) Point OrConX at your rig (detects endpoints, picks a default model that fits your RAM)
+orconx init --force
+# 4) Verify fit, then chat (above) or serve anywhere:
+orconx doctor --fit 8
+orconx chat -m qwen3:8b "hello"
+</pre></details>
 <h2 id="chat-sec">Chat</h2>
 <p><span id="modeldot" class="dot" title="not loaded"></span><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
 <button id="loadbtn">Load selected model</button> <button id="unloadbtn" type="button">Unload selected model</button> <span id="modelstate" class="small"></span></p>
@@ -116,10 +127,11 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <div id="reply"></div>
 <h2 id="xray-sec">X-Ray — behind the curtain</h2>
 <div id="xray">loading…</div>
+<div id="infopanel" class="box" style="display:none;margin-top:.5rem"></div>
 <p class="small">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron. Identical processes are grouped (×N).</p>
 <h2 id="memory-sec">Memory bank</h2>
 <div id="meminfo" class="box">loading…</div>
-<p><textarea id="facttext" placeholder="Remember this… (stored in ~/.orcon/memory/facts.md)"></textarea></p>
+<p><textarea id="facttext" placeholder="Remember this… (stored in ~/.orconx/memory/facts.md)"></textarea></p>
 <p><button id="rememberbtn">Remember</button>
 <input id="recallq" size="34" placeholder="Search memory bank…">
 <button id="recallbtn">Recall</button></p>
@@ -244,10 +256,74 @@ document.getElementById("unloadbtn").onclick = ()=>{
   const model = document.getElementById("model").value.trim();
   unloadModel(model||null, null, document.getElementById("unloadbtn"));
 };
-document.getElementById("xray").addEventListener("click", e=>{
+function showInfo(html){
+  const el = document.getElementById("infopanel");
+  el.innerHTML = html;
+  el.style.display = "block";
+  el.scrollIntoView({behavior:"smooth", block:"nearest"});
+}
+async function agentAction(label, action, btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch("/api/agent",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({label, action})});
+    const j = await r.json();
+    showInfo(`<p><span class="cat">${esc(action)} agent</span> ${esc(label)} — ${r.ok ? esc(j.output||"done") : esc(j.error||r.status)}</p>`);
+  }catch(e){ showInfo(`<p>agent action failed: ${esc(String(e))}</p>`); }
+  if(btn) btn.disabled = false;
+  loadXray(); load();
+}
+function showProcInfo(p){
+  const g = p.guide || {};
+  let h = `<p><span class="cat">ⓘ ${esc(p.label)}</span> · pid ${p.pid} · ${p.rss_gb.toFixed(2)}GB · ${p.cpu_pct.toFixed(1)}%cpu${p.ports&&p.ports.length?" · :"+p.ports.join(", :"):""}${p.started?" · since "+esc(p.started):""}</p>`;
+  if(g.what) h += `<p>${esc(g.what)}</p>`;
+  if(p.detail) h += `<p class="small">cmd: ${esc(p.detail)}</p>`;
+  if(g.stop && g.stop.length){
+    h += `<p><span class="cat">How to end it safely</span></p>` + g.stop.map(s=>`<div>• ${esc(s)}</div>`).join("");
+  }
+  if(g.agent_label){
+    const ag = (lastXray?.agents||[]).find(a=>a.label===g.agent_label);
+    if(ag) h += ag.state!=="not loaded"
+      ? `<p><button data-agent-stop="${esc(g.agent_label)}">Stop agent (${esc(g.agent_label)})</button></p>`
+      : `<p><button data-agent-start="${esc(g.agent_label)}">Start agent (${esc(g.agent_label)})</button></p>`;
+  }
+  if(p.category==="LLM runtime" && lastXray?.loaded_models?.length){
+    h += `<p><span class="cat">Loaded models — unload directly:</span></p>` +
+      lastXray.loaded_models.map(m=>`<div>● ${esc(m.name)} (${esc(m.endpoint)}) <button data-unload="${esc(m.name)}" data-endpoint="${esc(m.endpoint)}">Unload</button></div>`).join("");
+  }
+  showInfo(h);
+}
+function showAgentInfo(a){
+  let h = `<p><span class="cat">ⓘ ${esc(a.label)}</span> — ${esc(a.state)}${a.pid?" · pid "+a.pid:(a.last_exit!==null&&a.last_exit!==undefined?" · last exit "+a.last_exit:"")}</p>`;
+  if(a.guide) h += `<p>${esc(a.guide)}</p>`;
+  h += a.state!=="not loaded"
+    ? `<p><button data-agent-stop="${esc(a.label)}">Stop agent</button></p>`
+    : `<p><button data-agent-start="${esc(a.label)}">Start agent</button></p>`;
+  showInfo(h);
+}
+function onXrayClick(e){
+  const stopB = e.target.closest("[data-agent-stop]");
+  if(stopB){ agentAction(stopB.dataset.agentStop, "stop", stopB); return; }
+  const startB = e.target.closest("[data-agent-start]");
+  if(startB){ agentAction(startB.dataset.agentStart, "start", startB); return; }
+  const infoB = e.target.closest("[data-info-pid]");
+  if(infoB){
+    const proc = (lastXray?.processes||[]).find(x=>String(x.pid)===infoB.dataset.infoPid);
+    if(proc) showProcInfo(proc);
+    return;
+  }
+  const agInfo = e.target.closest("[data-agent-info]");
+  if(agInfo){
+    const a = (lastXray?.agents||[]).find(x=>x.label===agInfo.dataset.agentInfo);
+    if(a) showAgentInfo(a);
+    return;
+  }
   const b = e.target.closest("[data-unload]");
   if(b) unloadModel(b.dataset.unload, b.dataset.endpoint||null, b);
-});
+}
+document.getElementById("xray").addEventListener("click", onXrayClick);
+document.getElementById("infopanel").addEventListener("click", onXrayClick);
 document.getElementById("send").onclick = async ()=>{
   const btn = document.getElementById("send");
   const out = document.getElementById("reply");
@@ -296,14 +372,17 @@ async function loadXray(){
       Object.values(groups).sort((a,b)=>b.rss-a.rss).forEach(g=>{
         const ports = g.ports.size ? " · :"+[...g.ports].sort((a,b)=>a-b).join(", :") : "";
         const n = g.count>1 ? ` ×${g.count}` : "";
-        h += `<div>● ${esc(g.label)}${n} — ${g.rss.toFixed(2)}GB total · ${g.cpu.toFixed(1)}%cpu max · pid ${g.firstPid}…${ports}</div>`;
+        h += `<div>● ${esc(g.label)}${n} — ${g.rss.toFixed(2)}GB total · ${g.cpu.toFixed(1)}%cpu max · pid ${g.firstPid}…${ports} <button data-info-pid="${g.firstPid}" title="What is this? How do I stop it safely?" style="font-size:.75em;padding:.1rem .45rem">ⓘ</button></div>`;
       });
     }
     if(j.agents&&j.agents.length){
       h += `<p><span class="cat">Launch agents</span></p>`;
       j.agents.forEach(a=>{
         const extra = a.pid ? " pid "+a.pid : (a.last_exit!==null&&a.last_exit!==undefined ? " exit "+a.last_exit : "");
-        h += `<div>${a.state==="running"?"●":"○"} ${esc(a.label)} — ${esc(a.state)}${extra}</div>`;
+        const actBtn = a.state!=="not loaded"
+          ? `<button data-agent-stop="${esc(a.label)}" style="font-size:.75em;padding:.1rem .45rem">Stop</button>`
+          : `<button data-agent-start="${esc(a.label)}" style="font-size:.75em;padding:.1rem .45rem">Start</button>`;
+        h += `<div>${a.state==="running"?"●":"○"} ${esc(a.label)} — ${esc(a.state)}${extra} ${actBtn} <button data-agent-info="${esc(a.label)}" title="What is this agent?" style="font-size:.75em;padding:.1rem .45rem">ⓘ</button></div>`;
       });
     }
     el.innerHTML = h;
@@ -451,7 +530,7 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
         ("GET", "/healthz") => json_response(
             stream,
             200,
-            &json!({"ok": true, "service": "orcon", "version": env!("CARGO_PKG_VERSION")}),
+            &json!({"ok": true, "service": "orconx", "version": env!("CARGO_PKG_VERSION")}),
         ),
         ("GET", "/api/status") => {
             let endpoints = rig.health_all();
@@ -727,6 +806,35 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                 Err(e) => json_response(stream, 502, &json!({"error": e})),
             }
         }
+        ("POST", "/api/agent") => {
+            // Direct launch-agent control (stop/start), allowlisted to the
+            // agents X-Ray found — never arbitrary commands.
+            let value: Value = if req.body.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        json_response(
+                            stream,
+                            502,
+                            &json!({"error": format!("invalid JSON body: {e}")}),
+                        );
+                        return;
+                    }
+                }
+            };
+            let label = value.get("label").and_then(Value::as_str).unwrap_or("");
+            let action = value.get("action").and_then(Value::as_str).unwrap_or("");
+            match crate::xray::agent_action(label, action) {
+                Ok(msg) => json_response(
+                    stream,
+                    200,
+                    &json!({"label": label, "action": action, "output": msg}),
+                ),
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
         ("GET", "/api/xray") => {
             let snap = crate::xray::collect_snapshot(cfg);
             match serde_json::to_value(&snap) {
@@ -751,7 +859,7 @@ pub fn serve(cfg: Config, host: &str, port: u16, token: Option<String>) -> Resul
     }
     let listener =
         TcpListener::bind((host, port)).map_err(|e| format!("bind {host}:{port}: {e}"))?;
-    println!("OrCon serving on http://{host}:{port}  (Ctrl-C to stop)");
+    println!("OrConX serving on http://{host}:{port}  (Ctrl-C to stop)");
     if token.is_some() {
         println!("token auth on: pass header x-orcon-token (dashboard: ?token=…)");
     }

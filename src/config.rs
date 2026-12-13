@@ -79,30 +79,50 @@ impl Config {
         }
     }
 
-    /// Where `init` writes and `load` looks first: `$ORCON_CONFIG`, else
-    /// `$ORCON_HOME/config.json`, else `~/.orcon/config.json`.
-    /// (`ORCON_HOME` also carries the memory bank — see `memory::home_dir`.)
-    pub fn default_path() -> PathBuf {
-        if let Ok(p) = std::env::var("ORCON_CONFIG") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p);
-            }
-        }
-        if let Ok(p) = std::env::var("ORCON_HOME") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p).join("config.json");
+    /// Portable home carrying config + memory bank. Resolution:
+    /// `$ORCONX_HOME`, else `$ORCON_HOME` (legacy alias), else `~/.orconx`
+    /// if it exists, else `~/.orcon` if it exists (pre-rename installs carry
+    /// over untouched), else `~/.orconx` for fresh installs.
+    pub fn config_home() -> PathBuf {
+        for var in ["ORCONX_HOME", "ORCON_HOME"] {
+            if let Ok(p) = std::env::var(var) {
+                if !p.trim().is_empty() {
+                    return PathBuf::from(p);
+                }
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".orcon").join("config.json")
+        let new_home = PathBuf::from(&home).join(".orconx");
+        if new_home.exists() {
+            return new_home;
+        }
+        let old_home = PathBuf::from(&home).join(".orcon");
+        if old_home.exists() {
+            return old_home;
+        }
+        new_home
     }
 
-    /// Load from `$ORCON_CONFIG` / `~/.orcon/config.json` / `./orcon.json`,
+    /// Where `init` writes and `load` looks first: `$ORCONX_CONFIG`, else
+    /// `$ORCON_CONFIG` (legacy alias), else `config_home()`.
+    pub fn default_path() -> PathBuf {
+        for var in ["ORCONX_CONFIG", "ORCON_CONFIG"] {
+            if let Ok(p) = std::env::var(var) {
+                if !p.trim().is_empty() {
+                    return PathBuf::from(p);
+                }
+            }
+        }
+        Self::config_home().join("config.json")
+    }
+
+    /// Load from `$ORCON_CONFIG` / `~/.orconx/config.json` / `./orcon.json`,
     /// falling back to built-in defaults. Returns (config, file_used).
     pub fn load() -> (Config, Option<PathBuf>) {
         let mut candidates = vec![Self::default_path()];
         if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("orcon.json"));
+            candidates.push(cwd.join("orconx.json"));
+            candidates.push(cwd.join("orcon.json")); // legacy alias
         }
         for path in candidates {
             if let Ok(text) = std::fs::read_to_string(&path) {

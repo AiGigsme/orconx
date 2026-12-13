@@ -1,10 +1,10 @@
 //! Portable memory bank: persistent chat sessions + remembered facts,
-//! stored as plain JSON/Markdown under ORCON_HOME (default `~/.orcon`).
+//! stored as plain JSON/Markdown under ORCON_HOME (default `~/.orconx`).
 //! Move the directory (or point ORCON_HOME at a USB stick) and the bank
 //! travels with the rig — no server, no database, no lock-in.
 //!
 //! Layout:
-//!   $ORCON_HOME/memory/facts.md            appended lines from `orcon remember`
+//!   $ORCON_HOME/memory/facts.md            appended lines from `orconx remember`
 //!   $ORCON_HOME/memory/sessions/<n>.json   {name, updated_unix, messages:[...]}
 
 use crate::rig::ChatMsg;
@@ -17,14 +17,11 @@ pub const DEFAULT_CLI_SESSION: &str = "default";
 /// Session used when dashboard/API chat omits `session` (persistence by default).
 pub const DEFAULT_API_SESSION: &str = "dashboard";
 
+/// Memory bank root's parent — the same portable home as the config
+/// (`ORCONX_HOME`, legacy `ORCON_HOME`, else `~/.orconx` with `~/.orcon`
+/// fallback for pre-rename installs). See `config::config_home`.
 pub fn home_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("ORCON_HOME") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".orcon")
+    crate::config::Config::config_home()
 }
 
 pub fn now_unix() -> u64 {
@@ -541,7 +538,7 @@ const BUILD_HINTS: [&str; 10] = [
     "brew install",
 ];
 const ACTION_CMDS: [&str; 14] = [
-    "cargo ", "git ", "orcon ", "python3 ", "python ", "curl ", "ollama ", "brew ", "npm ",
+    "cargo ", "git ", "orconx ", "python3 ", "python ", "curl ", "ollama ", "brew ", "npm ",
     "node ", "bun ", "chmod ", "mkdir", "cp ",
 ];
 
@@ -844,7 +841,7 @@ mod tests {
                 "Parker Solar Probe first close approach after 7 years".to_string(),
                 "Realistic missions take 7-10 years".to_string(),
             ],
-            actions: vec!["orcon chat --session dashboard".to_string()],
+            actions: vec!["orconx chat --session dashboard".to_string()],
             links: vec!["https://example.com/sun".to_string()],
             builds: vec!["cargo test --release".to_string()],
             meta: "model qwen3:8b · session dashboard · source chat".to_string(),
