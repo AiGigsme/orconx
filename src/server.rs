@@ -92,12 +92,28 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 .small{font-size:.85em;color:#999}
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:#666;margin-right:7px;vertical-align:middle}
 .dot-on{background:#22c55e;box-shadow:0 0 8px #22c55e}
+.ribbon{position:sticky;top:.5rem;z-index:10;background:#1c1c1c;border:1px solid #444;border-radius:10px;padding:.6rem .9rem;display:flex;flex-wrap:wrap;gap:.4rem 1.1rem;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+.ribbon button{padding:.3rem .7rem}
 </style></head><body>
 <h1>OrCon</h1>
 <p>Orchestrator / constructor admin for your local LLM rig.</p>
-<nav><a href="#status-sec">Status</a><a href="#xray-sec">X-Ray</a><a href="#memory-sec">Memory bank</a><a href="#chat-sec">Chat</a></nav>
-<h2 id="status-sec">Rig status</h2>
-<div id="status">loading…</div>
+<nav><a href="#chat-sec">Chat</a><a href="#xray-sec">X-Ray</a><a href="#memory-sec">Memory bank</a></nav>
+<div class="ribbon" id="ribbon">
+<span><span id="ribbon-ep-dot" class="dot"></span><span id="ribbon-ep">endpoint…</span></span>
+<span><span id="ribbon-model-dot" class="dot"></span><span id="ribbon-model">no model loaded…</span></span>
+<span id="ribbon-ram">RAM …</span>
+<span id="ribbon-mem">Memory …</span>
+<button id="ribbontoggle" type="button">Details ▾</button>
+</div>
+<div id="ribbondetails" class="box" style="display:none;margin-top:.5rem"></div>
+<h2 id="chat-sec">Chat</h2>
+<p><span id="modeldot" class="dot" title="not loaded"></span><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
+<button id="loadbtn">Load selected model</button> <span id="modelstate" class="small"></span></p>
+<p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
+<p><label>Session (saved automatically — clear field for ephemeral): <input id="session" size="24" value="dashboard" placeholder="e.g. rig-work"></label></p>
+<textarea id="prompt" placeholder="Ask the local model…"></textarea>
+<p><button id="send">Send</button></p>
+<div id="reply"></div>
 <h2 id="xray-sec">X-Ray — behind the curtain</h2>
 <div id="xray">loading…</div>
 <p class="small">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron. Identical processes are grouped (×N).</p>
@@ -108,17 +124,11 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 <input id="recallq" size="34" placeholder="Search memory bank…">
 <button id="recallbtn">Recall</button></p>
 <div id="recallout" class="box" style="display:none"></div>
-<h2 id="chat-sec">Chat</h2>
-<p><span id="modeldot" class="dot" title="not loaded"></span><label>Model: <select id="model"><option value="">Rig default (loading below…)</option></select></label>
-<button id="loadbtn">Load selected model</button> <span id="modelstate" class="small"></span></p>
-<p class="small" id="loadnote">“No model loaded” is normal: Ollama loads a model on first chat and unloads it after ~5 min idle. Blank model = rig default. Use Load to warm a model now (cold start can take a while).</p>
-<p><label>Session (saved automatically — clear field for ephemeral): <input id="session" size="24" value="dashboard" placeholder="e.g. rig-work"></label></p>
-<textarea id="prompt" placeholder="Ask the local model…"></textarea>
-<p><button id="send">Send</button></p>
-<div id="reply"></div>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
 let lastStatus = null;
+let lastXray = null;
+let lastMemory = null;
 function loadedNames(j){ return (j.loaded||[]).map(s=>String(s).split(" (")[0].trim()); }
 function updateModelDot(){
   const sel = document.getElementById("model");
@@ -135,22 +145,61 @@ function updateModelDot(){
     : `not loaded — Load or first chat will start ${selected}`;
   state.style.color = on ? "#4ade80" : "";
 }
+function updateRibbon(){
+  const epDot = document.getElementById("ribbon-ep-dot");
+  const epTxt = document.getElementById("ribbon-ep");
+  const mDot = document.getElementById("ribbon-model-dot");
+  const mTxt = document.getElementById("ribbon-model");
+  const ramEl = document.getElementById("ribbon-ram");
+  const memEl = document.getElementById("ribbon-mem");
+  const det = document.getElementById("ribbondetails");
+  if(!epDot || !lastStatus) return;
+  const eps = lastStatus.endpoints||[];
+  const anyOk = eps.some(e=>e.ok);
+  epDot.className = "dot" + (anyOk ? " dot-on" : "");
+  epTxt.textContent = eps.length ? eps.map(e=>`${e.ok?"●":"○"} ${e.name}`).join(" ") : "no endpoints";
+  const names = loadedNames(lastStatus);
+  mDot.className = "dot" + (names.length ? " dot-on" : "");
+  mDot.title = names.length ? `loaded: ${names.join(", ")}` : "no model loaded";
+  mTxt.textContent = names.length ? `loaded: ${names.join(", ")}` : "no model loaded";
+  if(lastXray && lastXray.ram){
+    const r = lastXray.ram;
+    ramEl.textContent = `RAM ≈${r.available_gb.toFixed(1)}GB avail · ${r.resident_gb.toFixed(1)}/${r.total_gb.toFixed(1)}GB used · swap ${r.swap_used_gb.toFixed(1)}GB`;
+    ramEl.style.color = r.available_gb < 4 ? "#fbbf24" : "";
+  }
+  if(lastMemory){
+    memEl.textContent = `Memory: ${lastMemory.tasks_total||0} task(s) · ${lastMemory.facts_total||0} fact(s) · ${(lastMemory.sessions||[]).length} session(s)`;
+  }
+  let d = eps.map(e=>`${e.ok?"● OK":"○ DOWN"} ${esc(e.name)} (${esc(e.kind)}) ${esc(e.base_url)} — ${esc(e.detail)}`).join("<br>");
+  d += `<br>models: ${(lastStatus.models||[]).length} · rig default: ${esc(lastStatus.default_model||"-")} · endpoint default: ${esc(lastStatus.default_endpoint||"-")} · loaded: ${esc((lastStatus.loaded||[]).join(", ")||"none")}`;
+  if(lastXray && lastXray.ram){
+    const r = lastXray.ram;
+    d += `<br>RAM: ${r.resident_gb.toFixed(1)}GB resident of ${r.total_gb.toFixed(1)}GB · ≈${r.available_gb.toFixed(1)}GB available · swap ${r.swap_used_gb.toFixed(2)}GB`;
+  }
+  if(lastXray && lastXray.processes){
+    const top = [...lastXray.processes].sort((a,b)=>b.rss_gb-a.rss_gb).slice(0,3);
+    if(top.length) d += `<br>Top residents: ${top.map(p=>`${esc(p.label)} ${p.rss_gb.toFixed(1)}GB`).join(" · ")}`;
+  }
+  if(lastMemory){
+    d += `<br>Bank: ${esc(lastMemory.root||"")} — ${lastMemory.tasks_total||0} task(s), ${lastMemory.facts_total||0} fact(s), ${(lastMemory.sessions||[]).length} session(s)`;
+    const tr = lastMemory.tasks_recent||[];
+    if(tr.length) d += `<br>Latest task: #${tr[tr.length-1].idx} ${esc(tr[tr.length-1].title)}`;
+  }
+  det.innerHTML = d || "loading…";
+}
 async function load(){
   try{
     const r = await fetch("/api/status",{headers: token?{"x-orcon-token":token}:{}});
     const j = await r.json();
-    const lines = (j.endpoints||[]).map(e=>`${e.ok?"OK  ":"DOWN"} ${e.name} (${e.kind}) ${e.base_url} — ${e.detail}`);
-    lines.push(`models: ${(j.models||[]).length}, loaded: ${(j.loaded||[]).join(", ")||"none (first chat or Load will start one)"}`);
     lastStatus = j;
-    const anyLoaded = (j.loaded||[]).length > 0;
-    document.getElementById("status").innerHTML = `<span class="dot${anyLoaded?" dot-on":""}" title="${anyLoaded?"a model is loaded":"no model loaded"}"></span>` + esc(lines.join("\n"));
     const sel = document.getElementById("model");
     const cur = sel.value;
     sel.innerHTML = `<option value="">Rig default: ${esc(j.default_model||"(first listed)")}</option>` +
       (j.models||[]).map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join("");
     if([...sel.options].some(o=>o.value===cur)) sel.value = cur;
     updateModelDot();
-  }catch(e){ document.getElementById("status").textContent = "status failed: "+e; }
+    updateRibbon();
+  }catch(e){ const el=document.getElementById("ribbon-ep"); if(el) el.textContent = "status failed: "+e; }
 }
 document.getElementById("loadbtn").onclick = async ()=>{
   const btn = document.getElementById("loadbtn");
@@ -195,6 +244,7 @@ async function loadXray(){
   try{
     const r = await fetch("/api/xray",{headers: token?{"x-orcon-token":token}:{}});
     const j = await r.json();
+    lastXray = j;
     let h = "";
     if(j.ram){
       const pct = Math.round(j.ram.resident_gb/j.ram.total_gb*100);
@@ -229,6 +279,7 @@ async function loadXray(){
       });
     }
     el.innerHTML = h;
+    updateRibbon();
   }catch(e){ el.textContent = "xray failed: "+e; }
 }
 async function loadMemory(){
@@ -236,6 +287,7 @@ async function loadMemory(){
   try{
     const r = await fetch("/api/memory",{headers: token?{"x-orcon-token":token}:{}});
     const j = await r.json();
+    lastMemory = j;
     let h = `<p><span class="cat">Bank:</span> ${esc(j.root)} — ${j.tasks_total||0} task(s), ${j.facts_total} fact(s), ${(j.sessions||[]).length} session(s)</p>`;
     if(j.tasks_recent && j.tasks_recent.length){
       h += `<p><span class="cat">Task memory (auto-distilled bullets)</span></p>` + j.tasks_recent.map(t=>{
@@ -255,6 +307,7 @@ async function loadMemory(){
       h += `<p><span class="cat">Saved chat sessions</span></p>` + j.sessions.map(s=>`<div>● ${esc(s.name)} — ${s.messages} messages · ${esc(s.updated)}</div>`).join("");
     }
     el.innerHTML = h;
+    updateRibbon();
   }catch(e){ el.textContent = "memory failed: "+e; }
 }
 document.getElementById("rememberbtn").onclick = async ()=>{
@@ -282,6 +335,13 @@ document.getElementById("recallbtn").onclick = async ()=>{
       ? j.hits.map(h=>`<div>• [${esc(h.source)}] ${esc(h.line)}</div>`).join("")
       : "(no matches in the memory bank)";
   }catch(e){ out.textContent = "recall failed: "+e; }
+};
+document.getElementById("ribbontoggle").onclick = ()=>{
+  const det = document.getElementById("ribbondetails");
+  const open = det.style.display !== "none";
+  det.style.display = open ? "none" : "block";
+  document.getElementById("ribbontoggle").textContent = open ? "Details ▾" : "Details ▴";
+  if(!open) updateRibbon();
 };
 document.getElementById("model").addEventListener("change", updateModelDot);
 load();
@@ -691,6 +751,22 @@ mod tests {
             Some("rig-work")
         );
         assert_eq!(resolve_api_session(&json!({"session": ""})), None);
+    }
+
+    #[test]
+    fn dashboard_layout_chat_first_with_ribbon() {
+        // Chat-first layout: sticky ribbon at top, Chat section before X-Ray.
+        assert!(DASHBOARD.contains("id=\"ribbon\""));
+        assert!(DASHBOARD.contains("ribbontoggle"));
+        assert!(DASHBOARD.contains("ribbondetails"));
+        assert!(DASHBOARD.contains("updateRibbon"));
+        let ribbon = DASHBOARD.find("id=\"ribbon\"").unwrap();
+        let chat = DASHBOARD.find("id=\"chat-sec\"").unwrap();
+        let xray = DASHBOARD.find("id=\"xray-sec\"").unwrap();
+        assert!(
+            ribbon < chat && chat < xray,
+            "expected ribbon < chat < xray"
+        );
     }
 
     #[test]
