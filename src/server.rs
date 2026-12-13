@@ -135,9 +135,11 @@ orconx chat -m qwen3:8b "hello"
 <p class="small">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron. Identical processes are grouped (×N).</p>
 <h2 id="memory-sec">Memory bank</h2>
 <div id="meminfo" class="box">loading…</div>
-<p><textarea id="facttext" placeholder="Remember this… (stored in ~/.orconx/memory/facts.md)"></textarea></p>
-<p><button id="rememberbtn">Remember</button>
-<input id="recallq" size="34" placeholder="Search memory bank…">
+<p><b>Remember a fact</b> <span class="small">— type it in the big box, then click Remember fact (saved to the memory bank)</span></p>
+<p><textarea id="facttext" placeholder="Type a short fact to store here, then click Remember fact below…"></textarea></p>
+<p><button id="rememberbtn">Remember fact</button></p>
+<p style="margin-top:1rem"><b>Search memory</b> <span class="small">— type in the small box, then click Recall (searches tasks + facts + sessions)</span></p>
+<p><input id="recallq" size="34" placeholder="Search memory bank…">
 <button id="recallbtn">Recall</button></p>
 <div id="recallout" class="box" style="display:none"></div>
 </div>
@@ -916,6 +918,9 @@ mod tests {
         assert!(DASHBOARD.contains("unloadbtn"));
         assert!(DASHBOARD.contains("/api/unload"));
         assert!(DASHBOARD.contains("data-unload"));
+        // Memory fields are labeled as two separate actions (big box = remember, small box = recall).
+        assert!(DASHBOARD.contains("Remember a fact"));
+        assert!(DASHBOARD.contains("Search memory"));
     }
 
     #[test]
