@@ -48,11 +48,13 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | `orconx remember <TEXT...>` | Append a timestamped fact to the memory bank |
 | `orconx recall [QUERY...]` | Search the memory bank (tasks + facts + saved sessions); no query = most recent facts |
 | `orconx sessions` | List saved chat sessions (name, message count, updated) |
+| `orconx archive create [--label L]` / `list` / `restore <ID> [--to DIR]` | Snapshot the whole memory bank (tasks/facts/sessions/reports + manifest), list snapshots, restore one (into the bank with an automatic pre-restore safety archive, or extracted to a directory with `--to`) |
+| `orconx tools` / `tools scan [PATH] [--depth N]` / `tools analyze <PATH> [MIN_MB]` / `tools launch forge\|filemap [PATH]` / `tools kb <QUERY>` / `tools level` / `tools mcprs check\|bots` | The rig's existing apps as tools: status/discovery (found binaries + running processes/ports), FileMap headless scan/analyze passthrough, GUI launch, legacy `~/tools` webkit-kb/level passthrough, MCPrs read-only passthrough. Dashboard has a matching Tools panel |
 | `orconx log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]...` | Store a small task-oriented memory entry (bullets + actions/links/build info for rebuilds). Persisted chats auto-create these, distilled |
 | `orconx tasks [QUERY...]` / `orconx task <N>` | List task entries compactly (optional filter) / show entry N in full |
 | `orconx xray` (alias `monitor`) | Behind-the-curtain monitor: categorized processes (LLM runtimes, agent runtimes like Hermes/OpenClaw, rig apps, local servers + ports), RAM, launch agents, cron, endpoints, loaded models |
 | `orconx report [--save]` | Print a **detailed X-Ray report** (deterministic Markdown from the live snapshot — no LLM guessing; `--save` also stores it in the memory bank `reports/` + a task entry). Dashboard: **Detailed Report** button |
-| `orconx serve [--host H] [--port N]` | Admin dashboard at `/` — **chat-first under a simple sticky ribbon** (green dot + endpoint name or none, green dot + loaded model name or none, `RAM N% used`, **Dashboard ▾**), then Chat (model dropdown + Load/Unload buttons + session field prefilled `dashboard`). Everything else is rolled up in the **Dashboard expander**: rig details (endpoints/RAM/top residents/bank), quick-start, **live X-Ray panel** (auto-refresh 5s, identical processes grouped, ⓘ info + per-model Unload + agent Stop/Start), **Memory bank panel** (task entries, facts, sessions, Remember/Recall). Ribbon + panels refresh every 5s, so the green dot clears itself when a model unloads. JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `GET /api/memory`, `POST /api/load`, `POST /api/unload`, `POST /api/remember`, `POST /api/recall`, `POST /api/chat {"model":…,"endpoint":…,"session":…,"messages":[…]}`; `GET /healthz`. Thread per connection — a long cold model load no longer freezes the page. Unknown-model note: "loaded: none" is normal — Ollama loads on first chat/`/api/load` and unloads after ~5 min idle |
+| `orconx serve [--host H] [--port N]` | Admin dashboard at `/` — **chat-first under a simple sticky ribbon** (green dot + endpoint name or none, green dot + loaded model name or none, `RAM N% used`, **Dashboard ▾**), then Chat (model dropdown + Load/Unload buttons + session field prefilled `dashboard`). Everything else is rolled up in the **Dashboard expander**: rig details (endpoints/RAM/top residents/bank), quick-start, **live X-Ray panel** (auto-refresh 5s, identical processes grouped, ⓘ info + per-model Unload + agent Stop/Start), **Memory bank panel** (task entries, facts, sessions, Remember/Recall, Archive/Restore), **Tools panel** (status + FileMap scan/analyze + launch Forge/FileMap). Ribbon + panels refresh every 5s, so the green dot clears itself when a model unloads. JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `GET /api/memory`, `POST /api/load`, `POST /api/unload`, `POST /api/remember`, `POST /api/recall`, `POST /api/chat {"model":…,"endpoint":…,"session":…,"messages":[…]}`; `GET /healthz`. Thread per connection — a long cold model load no longer freezes the page. Unknown-model note: "loaded: none" is normal — Ollama loads on first chat/`/api/load` and unloads after ~5 min idle |
 
 ## Memory bank (task-oriented persistence without restarting from scratch)
 
@@ -85,6 +87,12 @@ The bank under `$ORCON_HOME/memory/` (default `~/.orconx/memory/`) has three lay
 `orconx recall <topic>` searches all three layers (task bullets included, tagged
 `task:#N <title>`). Point `ORCON_HOME` at any folder — a synced dir, an external drive —
 and config, tasks, sessions, and facts travel with the rig. No database, no server.
+**Archive & retrieve:** `orconx archive create [--label L]` snapshots the whole bank
+(tasks/facts/sessions/reports + manifest) into `memory/archives/<id>/`; `archive list`
+shows them; `archive restore <ID>` puts one back (taking a `pre-restore` safety archive
+of the current bank first), or `archive restore <ID> --to DIR` extracts it to a directory
+without touching the live bank. Dashboard Memory panel has Archive now + per-archive
+Restore buttons; doctor reports the archive count.
 `orconx doctor` reports bank status (facts/sessions/tasks counts; WARN only while the bank
 has never been written to). This replaces the fragile terminal-era chain
 (`session_carryover.json` + scheduler jobs + heartbeat state files) with plain files the

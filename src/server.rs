@@ -97,7 +97,7 @@ nav a{color:#7dd3fc;margin-right:.8rem}
 </style></head><body>
 <h1>OrConX</h1>
 <p>X-ray vision for your local AI rig — every model, gateway, daemon and heartbeat, with chat, task memory, and safe stop controls.</p>
-<nav><a href="#chat-sec">Chat</a><a href="#xray-sec" data-goto="xray-sec">X-Ray</a><a href="#memory-sec" data-goto="memory-sec">Memory bank</a></nav>
+<nav><a href="#chat-sec">Chat</a><a href="#xray-sec" data-goto="xray-sec">X-Ray</a><a href="#memory-sec" data-goto="memory-sec">Memory bank</a><a href="#tools-sec" data-goto="tools-sec">Tools</a></nav>
 <div class="ribbon" id="ribbon">
 <span><span id="ribbon-ep-dot" class="dot"></span><span id="ribbon-ep">endpoint…</span></span>
 <span><span id="ribbon-model-dot" class="dot"></span><span id="ribbon-model">no model loaded…</span></span>
@@ -138,6 +138,8 @@ orconx chat -m qwen3:8b "hello"
 <p class="small">Auto-refreshes every 5s: LLM instances, agent runtimes (Hermes/OpenClaw), rig apps, local servers + ports, launch agents, cron. Identical processes are grouped (×N).</p>
 <h2 id="memory-sec">Memory bank</h2>
 <div id="meminfo" class="box">loading…</div>
+<p><button id="archivenowbtn" type="button">Archive memory bank now</button> <span id="archivenote" class="small"></span></p>
+<div id="archivelist"></div>
 <p><b>Remember a fact</b> <span class="small">— type it in the big box, then click Remember fact (saved to the memory bank)</span></p>
 <p><textarea id="facttext" placeholder="Type a short fact to store here, then click Remember fact below…"></textarea></p>
 <p><button id="rememberbtn">Remember fact</button></p>
@@ -145,6 +147,11 @@ orconx chat -m qwen3:8b "hello"
 <p><input id="recallq" size="34" placeholder="Search memory bank…">
 <button id="recallbtn">Recall</button></p>
 <div id="recallout" class="box" style="display:none"></div>
+<h2 id="tools-sec">Tools — rig apps OrConX can drive</h2>
+<div id="toolsinfo" class="box">loading…</div>
+<p><label>Path for scan/analyze/launch: <input id="toolpath" size="30" value="~/Downloads"></label></p>
+<p><button id="scanbtn" type="button">FileMap: scan path</button> <button id="analyzebtn" type="button">FileMap: analyze path</button> <button id="launchforgeb" type="button">Launch Forge</button> <button id="launchfilemapb" type="button">Launch FileMap</button></p>
+<pre id="toolsout" class="box" style="display:none;white-space:pre-wrap"></pre>
 </div>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
@@ -415,6 +422,53 @@ document.getElementById("savereportbtn").onclick = async ()=>{
     if(r.ok) loadMemory();
   }catch(e){ note.textContent = "save failed: "+e; }
 };
+async function loadTools(){
+  const el = document.getElementById("toolsinfo");
+  if(!el) return;
+  try{
+    const r = await fetch("/api/tools",{headers: token?{"x-orcon-token":token}:{}});
+    const j = await r.json();
+    el.innerHTML = (j.tools||[]).map(t=>{
+      const dot = t.running>0 ? "dot dot-on" : "dot";
+      const bin = t.found ? esc(t.binary||"") : `not found (${esc(t.hint)})`;
+      const run = t.running>0 ? ` · running ×${t.running}${t.ports&&t.ports.length?" :"+t.ports.join(", :"):""}` : "";
+      return `<div><span class="${dot}"></span><b>${esc(t.label)}</b> (${esc(t.name)}) — ${bin}${run}</div>`;
+    }).join("") || "no tools registered";
+  }catch(e){ el.textContent = "tools failed: "+e; }
+}
+async function runTool(tool, btn){
+  const out = document.getElementById("toolsout");
+  const path = document.getElementById("toolpath").value.trim();
+  out.style.display = "block"; out.textContent = `running ${tool} on ${path}…`;
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch("/api/tools/run",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({tool, path})});
+    const j = await r.json();
+    out.textContent = r.ok ? (j.output||"") + `\n[exit ${j.exit_code}${j.truncated?" · truncated":""}]` : "error: "+(j.error||r.status);
+  }catch(e){ out.textContent = "error: "+e; }
+  if(btn) btn.disabled = false;
+}
+async function launchTool(tool, btn){
+  const out = document.getElementById("toolsout");
+  const path = document.getElementById("toolpath").value.trim();
+  out.style.display = "block"; out.textContent = `launching ${tool}…`;
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch("/api/tools/launch",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({tool, path})});
+    const j = await r.json();
+    out.textContent = r.ok ? `launched ${tool} pid ${j.pid}: ${j.binary}` : "launch failed: "+(j.error||r.status);
+  }catch(e){ out.textContent = "launch failed: "+e; }
+  if(btn) btn.disabled = false;
+  loadTools();
+}
+document.getElementById("scanbtn").onclick = e=>runTool("filemap-scan", e.target);
+document.getElementById("analyzebtn").onclick = e=>runTool("filemap-analyze", e.target);
+document.getElementById("launchforgeb").onclick = e=>launchTool("forge", e.target);
+document.getElementById("launchfilemapb").onclick = e=>launchTool("filemap", e.target);
 async function loadMemory(){
   const el = document.getElementById("meminfo");
   try{
@@ -440,9 +494,41 @@ async function loadMemory(){
       h += `<p><span class="cat">Saved chat sessions</span></p>` + j.sessions.map(s=>`<div><span class="dot"></span>${esc(s.name)} — ${s.messages} messages · ${esc(s.updated)}</div>`).join("");
     }
     el.innerHTML = h;
+    const al = document.getElementById("archivelist");
+    if(al){
+      al.innerHTML = (j.archives&&j.archives.length)
+        ? `<p><span class="cat">Archives</span></p>` + j.archives.map(a=>`<div><span class="dot"></span>${esc(a.id)} — ${esc(a.created)} · ${a.files} file(s) <button data-archive-restore="${esc(a.id)}" style="font-size:.75em;padding:.1rem .45rem">Restore</button></div>`).join("")
+        : `<p class="small">No archives yet — Archive now snapshots tasks/facts/sessions/reports.</p>`;
+    }
     updateRibbon();
   }catch(e){ el.textContent = "memory failed: "+e; }
 }
+document.getElementById("archivenowbtn").onclick = async ()=>{
+  const note = document.getElementById("archivenote");
+  note.textContent = "archiving…";
+  try{
+    const r = await fetch("/api/archive/create",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})}, body:"{}"});
+    const j = await r.json();
+    note.textContent = r.ok ? `archived: ${j.id}` : "archive failed: "+(j.error||r.status);
+    if(r.ok) loadMemory();
+  }catch(e){ note.textContent = "archive failed: "+e; }
+};
+document.getElementById("archivelist").addEventListener("click", async e=>{
+  const b = e.target.closest("[data-archive-restore]");
+  if(!b) return;
+  if(!confirm("Restore memory bank from archive "+b.dataset.archiveRestore+"? A safety archive of the current bank is created first.")) return;
+  const note = document.getElementById("archivenote");
+  note.textContent = "restoring…";
+  try{
+    const r = await fetch("/api/archive/restore",{method:"POST",
+      headers:{"Content-Type":"application/json", ...(token?{"x-orcon-token":token}:{})},
+      body: JSON.stringify({id:b.dataset.archiveRestore})});
+    const j = await r.json();
+    note.textContent = r.ok ? `restored ${j.restored_files} file(s) from ${j.id}` : "restore failed: "+(j.error||r.status);
+    loadMemory(); loadXray();
+  }catch(err){ note.textContent = "restore failed: "+err; }
+});
 document.getElementById("rememberbtn").onclick = async ()=>{
   const text = document.getElementById("facttext").value.trim();
   if(!text) return;
@@ -489,7 +575,8 @@ document.getElementById("model").addEventListener("change", updateModelDot);
 load();
 loadXray();
 loadMemory();
-setInterval(()=>{ load(); loadXray(); loadMemory(); }, 5000);
+loadTools();
+setInterval(()=>{ load(); loadXray(); loadMemory(); loadTools(); }, 5000);
 </script>
 </body></html>"##;
 
@@ -761,6 +848,9 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                         "messages": s.messages,
                         "updated": crate::memory::format_ts(s.updated_unix),
                     })).collect::<Vec<_>>(),
+                    "archives": bank.list_archives().iter().map(|a| json!({
+                        "id": a.id, "label": a.label, "created": a.created, "files": a.files,
+                    })).collect::<Vec<_>>(),
                 }),
             );
         }
@@ -881,14 +971,14 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
         ("GET", "/api/report") => {
             let snap = crate::xray::collect_snapshot(cfg);
             let bank = crate::memory::Bank::new();
-            let (_, facts, sessions, tasks) = bank.status();
+            let (_, facts, sessions, tasks, _archives) = bank.status();
             let report = crate::xray::render_report(&snap, (facts, sessions, tasks));
             respond(stream, 200, "text/markdown; charset=utf-8", &report);
         }
         ("POST", "/api/report/save") => {
             let snap = crate::xray::collect_snapshot(cfg);
             let bank = crate::memory::Bank::new();
-            let (_, facts, sessions, tasks) = bank.status();
+            let (_, facts, sessions, tasks, _archives) = bank.status();
             let report = crate::xray::render_report(&snap, (facts, sessions, tasks));
             match bank.save_report(&report) {
                 Ok(path) => {
@@ -911,6 +1001,153 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                         Err(e) => json_response(stream, 502, &json!({"error": e})),
                     }
                 }
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("POST", "/api/archive/create") => {
+            let value: Value = if req.body.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}))
+            };
+            let label = value
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let bank = crate::memory::Bank::new();
+            match bank.create_archive(label.as_deref()) {
+                Ok(path) => json_response(
+                    stream,
+                    200,
+                    &json!({"path": path.display().to_string(), "id": path.file_name().unwrap_or_default().to_string_lossy().to_string()}),
+                ),
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("POST", "/api/archive/restore") => {
+            let value: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let id = value.get("id").and_then(Value::as_str).unwrap_or("");
+            let bank = crate::memory::Bank::new();
+            match bank.restore_archive(id) {
+                Ok(n) => json_response(stream, 200, &json!({"id": id, "restored_files": n})),
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("GET", "/api/tools") => {
+            let table = crate::tools::status_table();
+            json_response(
+                stream,
+                200,
+                &json!({"tools": table.iter().map(|t| json!({
+                    "name": t.name, "label": t.label, "found": t.found,
+                    "binary": t.binary, "hint": t.hint, "running": t.running, "ports": t.ports,
+                })).collect::<Vec<_>>() }),
+            );
+        }
+        ("POST", "/api/tools/run") => {
+            let value: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let tool = value.get("tool").and_then(Value::as_str).unwrap_or("");
+            let raw_path = value
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("~/Downloads");
+            let expanded = crate::tools::expand_tilde(raw_path);
+            if !matches!(tool, "filemap-scan" | "filemap-analyze") {
+                json_response(
+                    stream,
+                    502,
+                    &json!({"error": format!("unknown tool run '{tool}' (filemap-scan|filemap-analyze)")}),
+                );
+                return;
+            }
+            if !expanded.exists() {
+                json_response(
+                    stream,
+                    502,
+                    &json!({"error": format!("path not found: {}", expanded.display())}),
+                );
+                return;
+            }
+            let Some((_, bin)) = crate::tools::find_tool_binary("filemap") else {
+                json_response(
+                    stream,
+                    502,
+                    &json!({"error": "filemap binary not found — build it in ~/filemap (cargo build --release)"}),
+                );
+                return;
+            };
+            let mut a: Vec<String> = if tool == "filemap-scan" {
+                vec![
+                    "--self-test-scan".to_string(),
+                    expanded.to_string_lossy().to_string(),
+                ]
+            } else {
+                vec![
+                    "--analyze".to_string(),
+                    expanded.to_string_lossy().to_string(),
+                ]
+            };
+            if tool == "filemap-scan" {
+                if let Some(d) = value.get("depth").and_then(Value::as_u64) {
+                    a.push(d.to_string());
+                }
+            } else if let Some(mb) = value.get("min_mb").and_then(Value::as_u64) {
+                a.push(mb.to_string());
+            }
+            match crate::tools::run_capture(&bin, &a) {
+                Ok((code, output, truncated)) => json_response(
+                    stream,
+                    200,
+                    &json!({"tool": tool, "exit_code": code, "output": output, "truncated": truncated}),
+                ),
+                Err(e) => json_response(stream, 502, &json!({"error": e})),
+            }
+        }
+        ("POST", "/api/tools/launch") => {
+            let value: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let tool = value.get("tool").and_then(Value::as_str).unwrap_or("");
+            if !matches!(tool, "forge" | "filemap") {
+                json_response(
+                    stream,
+                    502,
+                    &json!({"error": format!("launch supports forge|filemap (got '{tool}')")}),
+                );
+                return;
+            }
+            let raw_path = value
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut a: Vec<String> = Vec::new();
+            if let Some(p) = &raw_path {
+                if !p.trim().is_empty() {
+                    let expanded = crate::tools::expand_tilde(p);
+                    if !expanded.exists() {
+                        json_response(
+                            stream,
+                            502,
+                            &json!({"error": format!("path not found: {}", expanded.display())}),
+                        );
+                        return;
+                    }
+                    a.push(expanded.to_string_lossy().to_string());
+                }
+            }
+            let Some((_, bin)) = crate::tools::find_tool_binary(tool) else {
+                json_response(
+                    stream,
+                    502,
+                    &json!({"error": format!("{tool} binary not found")}),
+                );
+                return;
+            };
+            match crate::tools::launch_detached(&bin, &a) {
+                Ok(pid) => json_response(
+                    stream,
+                    200,
+                    &json!({"tool": tool, "pid": pid, "binary": bin.display().to_string()}),
+                ),
                 Err(e) => json_response(stream, 502, &json!({"error": e})),
             }
         }
@@ -984,6 +1221,9 @@ mod tests {
         assert!(DASHBOARD.contains("unloadbtn"));
         assert!(DASHBOARD.contains("/api/unload"));
         assert!(DASHBOARD.contains("data-unload"));
+        assert!(DASHBOARD.contains("/api/tools/run"));
+        assert!(DASHBOARD.contains("Archive memory bank now"));
+        assert!(DASHBOARD.contains("data-archive-restore"));
         // Memory fields are labeled as two separate actions (big box = remember, small box = recall).
         assert!(DASHBOARD.contains("Remember a fact"));
         assert!(DASHBOARD.contains("Search memory"));

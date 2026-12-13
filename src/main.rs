@@ -15,6 +15,7 @@ mod http;
 mod memory;
 mod rig;
 mod server;
+mod tools;
 mod xray;
 
 use config::{Config, Endpoint, Kind};
@@ -62,6 +63,19 @@ USAGE:
   orconx tasks [QUERY...]            list task-memory entries (compact bullets)
   orconx task <N>                    show full task entry N
   orconx sessions                    list saved chat sessions in the memory bank
+  orconx archive create [--label L]  snapshot the whole memory bank (tasks/facts/sessions/reports)
+  orconx archive list                list bank archives
+  orconx archive restore <ID> [--to DIR]
+                                    restore an archive (into the bank — safety snapshot first —
+                                    or extracted to DIR with --to)
+  orconx tools                       status of rig tools (Forge/FileMap/MCPrs/DotDNA/C0fi...):
+                                    found binaries + running processes/ports
+  orconx tools scan [PATH] [--depth N]   FileMap headless self-test scan (passthrough)
+  orconx tools analyze <PATH> [MIN_MB]   FileMap headless cleanup analysis (passthrough)
+  orconx tools launch forge|filemap [PATH]  launch the GUI app detached
+  orconx tools kb <QUERY...>         legacy ~/tools webkit KB search (passthrough)
+  orconx tools level                 legacy ~/tools level probe (passthrough)
+  orconx tools mcprs check|bots      MCPrs read-only passthrough (--check / bot list)
   orconx xray                        behind-the-curtain monitor: LLM/agent processes, ports,
                                     RAM, launch agents, cron (also at serve dashboard + /api/xray)
   orconx report [--save]            print a detailed X-Ray report (deterministic, no LLM);
@@ -89,6 +103,9 @@ struct Args {
     ephemeral: bool,
     xray_context: bool,
     save_report: bool,
+    label: Option<String>,
+    to_path: Option<PathBuf>,
+    depth: Option<u32>,
     host: Option<String>,
     port: Option<u16>,
     tools_dir: Option<PathBuf>,
@@ -107,6 +124,9 @@ fn parse_args() -> Args {
         ephemeral: false,
         xray_context: false,
         save_report: false,
+        label: None,
+        to_path: None,
+        depth: None,
         host: None,
         port: None,
         tools_dir: None,
@@ -128,6 +148,9 @@ fn parse_args() -> Args {
             "--ephemeral" => args.ephemeral = true,
             "--xray-context" => args.xray_context = true,
             "--save" => args.save_report = true,
+            "--label" => args.label = value(&mut i),
+            "--to" => args.to_path = value(&mut i).map(PathBuf::from),
+            "--depth" => args.depth = value(&mut i).and_then(|v| v.parse().ok()),
             "--host" => args.host = value(&mut i),
             "--port" => args.port = value(&mut i).and_then(|v| v.parse().ok()),
             "--tools-dir" => args.tools_dir = value(&mut i).map(PathBuf::from),
@@ -721,7 +744,7 @@ fn cmd_report(args: &Args) -> i32 {
     let (cfg, _used) = Config::load();
     let snap = xray::collect_snapshot(&cfg);
     let bank = memory::Bank::new();
-    let (_, facts, sessions, tasks) = bank.status();
+    let (_, facts, sessions, tasks, _archives) = bank.status();
     let report = xray::render_report(&snap, (facts, sessions, tasks));
     if args.save_report {
         match bank.save_report(&report) {
@@ -752,6 +775,250 @@ fn cmd_report(args: &Args) -> i32 {
         println!();
     }
     0
+}
+
+fn cmd_archive(args: &Args) -> i32 {
+    let bank = memory::Bank::new();
+    let Some(verb) = args.positionals.first().map(|s| s.as_str()) else {
+        eprintln!("usage: orconx archive create [--label L] | list | restore <ID> [--to DIR]");
+        return 1;
+    };
+    match verb {
+        "create" => match bank.create_archive(args.label.as_deref()) {
+            Ok(p) => {
+                println!("archived to {}", p.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        "list" => {
+            let archives = bank.list_archives();
+            if archives.is_empty() {
+                println!("(no archives yet — create one with: orconx archive create)");
+            }
+            for a in &archives {
+                println!(
+                    "{} {} — {} file(s) {}",
+                    a.id,
+                    a.created,
+                    a.files,
+                    a.path.display()
+                );
+            }
+            0
+        }
+        "restore" => {
+            let Some(id) = args.positionals.get(1) else {
+                eprintln!("usage: orconx archive restore <ID> [--to DIR]");
+                return 1;
+            };
+            let result = match &args.to_path {
+                Some(dest) => bank.restore_archive_to(id, dest).map(|n| (n, false)),
+                None => bank.restore_archive(id).map(|n| (n, true)),
+            };
+            match result {
+                Ok((n, into_bank)) => {
+                    println!(
+                        "restored {n} file(s) from archive '{id}'{}",
+                        if into_bank {
+                            " (a pre-restore safety archive was created first)"
+                        } else {
+                            ""
+                        }
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown archive action '{other}' (create|list|restore)");
+            1
+        }
+    }
+}
+
+fn cmd_tools(args: &Args) -> i32 {
+    let sub = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "" => {
+            for t in tools::status_table() {
+                let dot = if t.running > 0 { "●" } else { "○" };
+                let bin = t
+                    .binary
+                    .clone()
+                    .unwrap_or_else(|| format!("not found ({})", t.hint));
+                let run = if t.running > 0 {
+                    let ports = if t.ports.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " :{}",
+                            t.ports
+                                .iter()
+                                .map(|p| p.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", :")
+                        )
+                    };
+                    format!(" · running ×{}{ports}", t.running)
+                } else {
+                    String::new()
+                };
+                println!("{dot} {:<8} {}{run}", t.name, bin);
+            }
+            0
+        }
+        "scan" => {
+            let Some((_, bin)) = tools::find_tool_binary("filemap") else {
+                eprintln!("error: filemap binary not found — build it in ~/filemap (cargo build --release)");
+                return 1;
+            };
+            let path = args
+                .positionals
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "~/Downloads".to_string());
+            let mut a = vec![
+                "--self-test-scan".to_string(),
+                tools::expand_tilde_str(&path),
+            ];
+            if let Some(d) = args.depth {
+                a.push(d.to_string());
+            }
+            tools::run_inherit(&bin, &a)
+        }
+        "analyze" => {
+            let Some(path) = args.positionals.get(1) else {
+                eprintln!("usage: orconx tools analyze <PATH> [MIN_MB]");
+                return 1;
+            };
+            let Some((_, bin)) = tools::find_tool_binary("filemap") else {
+                eprintln!("error: filemap binary not found — build it in ~/filemap (cargo build --release)");
+                return 1;
+            };
+            let mut a = vec!["--analyze".to_string(), tools::expand_tilde_str(path)];
+            if let Some(mb) = args.positionals.get(2) {
+                a.push(mb.clone());
+            }
+            tools::run_inherit(&bin, &a)
+        }
+        "launch" => {
+            let Some(tool) = args.positionals.get(1) else {
+                eprintln!("usage: orconx tools launch forge|filemap [PATH]");
+                return 1;
+            };
+            if !matches!(tool.as_str(), "forge" | "filemap") {
+                eprintln!("error: launch supports forge|filemap (got '{tool}')");
+                return 1;
+            }
+            let Some((spec, bin)) = tools::find_tool_binary(tool) else {
+                let hint = tools::known_tools()
+                    .iter()
+                    .find(|t| t.name == tool.as_str())
+                    .map(|t| t.hint)
+                    .unwrap_or("not found");
+                eprintln!("error: {tool} binary not found — {hint}");
+                return 1;
+            };
+            let _ = &spec;
+            let mut a: Vec<String> = Vec::new();
+            let mut shown = String::new();
+            if let Some(p) = args.positionals.get(2) {
+                let expanded = tools::expand_tilde(p);
+                if !expanded.exists() {
+                    eprintln!("error: path not found: {}", expanded.display());
+                    return 1;
+                }
+                shown = format!(" {}", expanded.display());
+                a.push(expanded.to_string_lossy().to_string());
+            }
+            match tools::launch_detached(&bin, &a) {
+                Ok(pid) => {
+                    println!("launched {tool} pid {pid}: {}{shown}", bin.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        "kb" => {
+            let query: Vec<&str> = args
+                .positionals
+                .iter()
+                .skip(1)
+                .map(|s| s.as_str())
+                .collect();
+            if query.is_empty() {
+                eprintln!("usage: orconx tools kb <QUERY...>");
+                return 1;
+            }
+            let dir = args
+                .tools_dir
+                .clone()
+                .unwrap_or_else(doctor::default_tools_dir);
+            let script = dir.join("webkit.py");
+            if !script.exists() {
+                eprintln!(
+                    "error: {} not found (legacy --tools-dir?)",
+                    script.display()
+                );
+                return 1;
+            }
+            tools::run_inherit(
+                std::path::Path::new("python3"),
+                &[
+                    script.to_string_lossy().to_string(),
+                    "kb".to_string(),
+                    query.join(" "),
+                ],
+            )
+        }
+        "level" => {
+            let dir = args
+                .tools_dir
+                .clone()
+                .unwrap_or_else(doctor::default_tools_dir);
+            let script = dir.join("level.py");
+            if !script.exists() {
+                eprintln!(
+                    "error: {} not found (legacy --tools-dir?)",
+                    script.display()
+                );
+                return 1;
+            }
+            tools::run_inherit(
+                std::path::Path::new("python3"),
+                &[script.to_string_lossy().to_string()],
+            )
+        }
+        "mcprs" => {
+            let Some((_, bin)) = tools::find_tool_binary("mcprs") else {
+                eprintln!("error: mcprs binary not found — build in ~/grok-connect-bot");
+                return 1;
+            };
+            match args.positionals.get(1).map(|s| s.as_str()) {
+                Some("check") => tools::run_inherit(&bin, &["--check".to_string()]),
+                Some("bots") => tools::run_inherit(&bin, &["bot".to_string(), "list".to_string()]),
+                _ => {
+                    eprintln!("usage: orconx tools mcprs check|bots (read-only passthroughs; create/connect stays in MCPrs itself)");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown tools subcommand '{other}' (scan|analyze|launch|kb|level|mcprs, or none for status)");
+            1
+        }
+    }
 }
 
 fn cmd_remember(args: &Args) -> i32 {
@@ -856,6 +1123,8 @@ fn run() -> i32 {
         "chat" => cmd_chat(&args),
         "unload" => cmd_unload(&args),
         "agent" => cmd_agent(&args),
+        "archive" => cmd_archive(&args),
+        "tools" => cmd_tools(&args),
         "report" => cmd_report(&args),
         "log-task" => cmd_log_task(&args),
         "tasks" => cmd_tasks(&args),

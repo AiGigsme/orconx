@@ -9,7 +9,7 @@
 
 use crate::rig::ChatMsg;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Session used when CLI `chat` is given no `--session` (persistence by default).
@@ -70,6 +70,69 @@ pub struct SessionFile {
     pub name: String,
     pub updated_unix: u64,
     pub messages: Vec<ChatMsg>,
+}
+
+fn sanitize_label(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned.trim_matches('-').chars().take(40).collect()
+}
+
+fn copy_tree(src: &Path, dest: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read entry: {e}"))?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if from.is_dir() {
+            count += copy_tree(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| format!("copy {}: {e}", from.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// (relative path, size) for every file under `dir`, sorted by path.
+fn walk_files(dir: &Path, base: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p, base));
+        } else if let Ok(meta) = entry.metadata() {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, meta.len()));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveInfo {
+    pub id: String,
+    pub label: Option<String>,
+    pub created: String,
+    pub path: PathBuf,
+    pub files: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -286,14 +349,15 @@ impl Bank {
         hits
     }
 
-    pub fn status(&self) -> (bool, usize, usize, usize) {
-        // (bank exists at all, fact lines, session count, task count)
+    pub fn status(&self) -> (bool, usize, usize, usize, usize) {
+        // (bank exists, fact lines, session count, task count, archive count)
         let exists = self.root.exists();
         (
             exists,
             self.facts().len(),
             self.list_sessions().len(),
             self.tasks().len(),
+            self.list_archives().len(),
         )
     }
 
@@ -309,6 +373,147 @@ impl Bank {
         }
         std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
         Ok(path)
+    }
+
+    pub fn archives_dir(&self) -> PathBuf {
+        self.root.join("archives")
+    }
+
+    /// Snapshot the whole bank (tasks/facts/sessions/reports) into
+    /// `archives/<id>/` with a manifest. Portable plain files — copy the
+    /// folder anywhere, restore with `restore_archive`.
+    pub fn create_archive(&self, label: Option<&str>) -> Result<PathBuf, String> {
+        if !self.root.exists() {
+            return Err("memory bank does not exist yet — nothing to archive".to_string());
+        }
+        let clean_label = label.map(sanitize_label).filter(|s| !s.is_empty());
+        let mut id = format_ts(now_unix()).replace(':', "-");
+        if let Some(l) = &clean_label {
+            id = format!("{id}-{l}");
+        }
+        let dest = self.archives_dir().join(&id);
+        if dest.exists() {
+            return Err(format!("archive '{id}' already exists"));
+        }
+        std::fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+        for name in ["tasks.md", "facts.md"] {
+            let src = self.root.join(name);
+            if src.exists() {
+                std::fs::copy(&src, dest.join(name)).map_err(|e| format!("copy {name}: {e}"))?;
+            }
+        }
+        for sub in ["sessions", "reports"] {
+            let src = self.root.join(sub);
+            if src.is_dir() {
+                copy_tree(&src, &dest.join(sub))?;
+            }
+        }
+        let (exists, facts, sessions, tasks, _) = self.status();
+        let _ = exists;
+        let manifest = serde_json::json!({
+            "id": id,
+            "label": clean_label,
+            "created_unix": now_unix(),
+            "created": format_ts(now_unix()),
+            "source_root": self.root.display().to_string(),
+            "counts": {"facts": facts, "sessions": sessions, "tasks": tasks},
+            "files": walk_files(&dest, &dest)
+                .iter()
+                .map(|(rel, size)| serde_json::json!({"path": rel, "size_bytes": size}))
+                .collect::<Vec<_>>(),
+        });
+        std::fs::write(
+            dest.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+        )
+        .map_err(|e| format!("write manifest: {e}"))?;
+        Ok(dest)
+    }
+
+    pub fn list_archives(&self) -> Vec<ArchiveInfo> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.archives_dir()) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            let mut label: Option<String> = None;
+            let mut created = id.clone();
+            if let Ok(text) = std::fs::read_to_string(path.join("manifest.json")) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    label = v.get("label").and_then(|x| x.as_str()).map(str::to_string);
+                    if let Some(c) = v.get("created").and_then(|x| x.as_str()) {
+                        created = c.to_string();
+                    }
+                }
+            }
+            out.push(ArchiveInfo {
+                id,
+                label,
+                created,
+                path: path.clone(),
+                files: walk_files(&path, &path).len(),
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Copy one archive's layers into `dest_root` (replacing tasks/facts/
+    /// sessions/reports there). Returns the number of files copied.
+    pub fn restore_archive_to(&self, id: &str, dest: &Path) -> Result<usize, String> {
+        let src = self.archives_dir().join(id);
+        if !src.is_dir() {
+            let known: Vec<String> = self.list_archives().iter().map(|a| a.id.clone()).collect();
+            return Err(format!(
+                "no archive '{id}' (known: {})",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ));
+        }
+        std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+        let mut count = 0usize;
+        for name in ["tasks.md", "facts.md"] {
+            let s = src.join(name);
+            let d = dest.join(name);
+            if s.exists() {
+                std::fs::copy(&s, &d).map_err(|e| format!("restore {name}: {e}"))?;
+                count += 1;
+            } else if d.exists() {
+                std::fs::remove_file(&d).map_err(|e| format!("remove {name}: {e}"))?;
+            }
+        }
+        for sub in ["sessions", "reports"] {
+            let s = src.join(sub);
+            let d = dest.join(sub);
+            if s.is_dir() {
+                if d.exists() {
+                    std::fs::remove_dir_all(&d).map_err(|e| format!("clear {sub}: {e}"))?;
+                }
+                count += copy_tree(&s, &d)?;
+            } else if d.exists() {
+                std::fs::remove_dir_all(&d).map_err(|e| format!("remove {sub}: {e}"))?;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Restore an archive into this bank, first taking a safety archive of
+    /// the current bank (when non-empty) labeled `pre-restore`.
+    pub fn restore_archive(&self, id: &str) -> Result<usize, String> {
+        let (_, facts, sessions, tasks, _) = self.status();
+        if facts + sessions + tasks > 0 {
+            self.create_archive(Some("pre-restore"))?;
+        }
+        let root = self.root.clone();
+        self.restore_archive_to(id, &root)
     }
 
     pub fn tasks_path(&self) -> PathBuf {
@@ -789,7 +994,7 @@ mod tests {
         let hits2 = bank.recall(Some("orca"));
         assert!(hits2.iter().any(|h| h.source == "session:smoke"));
 
-        let (exists, facts, sess, task_count) = bank.status();
+        let (exists, facts, sess, task_count, _arch) = bank.status();
         assert!(exists);
         assert_eq!(facts, 3);
         assert_eq!(sess, 1);
@@ -888,8 +1093,57 @@ mod tests {
         let hits2 = bank.recall(Some("example.com/sun"));
         assert!(hits2.iter().any(|h| h.source.starts_with("task:#1")));
 
-        let (_e, _f, _s, task_count) = bank.status();
+        let (_e, _f, _s, task_count, _a) = bank.status();
         assert_eq!(task_count, 2);
+        let _ = std::fs::remove_dir_all(bank.root.parent().unwrap());
+    }
+
+    #[test]
+    fn archive_create_list_restore_round_trip() {
+        let bank = temp_bank("archive");
+        assert!(bank.create_archive(None).is_err());
+
+        bank.remember("fact one ORCA").unwrap();
+        bank.append_task(&TaskDraft {
+            title: "Archived task".to_string(),
+            request: "please archive me".to_string(),
+            results: vec!["done".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        bank.save_session("s1", &[ChatMsg::user("hello ORCA")])
+            .unwrap();
+
+        let dest = bank.create_archive(Some("v1 snapshot!")).unwrap();
+        let id = dest.file_name().unwrap().to_string_lossy().to_string();
+        assert!(id.ends_with("-v1-snapshot"), "{id}");
+        assert!(dest.join("manifest.json").exists());
+        assert!(dest.join("tasks.md").exists());
+        assert!(dest.join("sessions/s1.json").exists());
+
+        let archives = bank.list_archives();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].label.as_deref(), Some("v1-snapshot"));
+
+        bank.remember("fact two SHOULD-VANISH").unwrap();
+        bank.append_task(&TaskDraft {
+            title: "Later task".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let restored = bank.restore_archive(&id).unwrap();
+        assert!(restored >= 2);
+        assert_eq!(bank.facts().len(), 1);
+        assert!(bank.facts()[0].contains("fact one ORCA"));
+        assert_eq!(bank.tasks().len(), 1);
+        assert!(bank.list_archives().len() >= 2, "safety archive expected");
+
+        let alt = bank.root.parent().unwrap().join("alt-bank");
+        bank.restore_archive_to(&id, &alt).unwrap();
+        assert!(alt.join("tasks.md").exists());
+        assert!(alt.join("sessions/s1.json").exists());
+        assert!(bank.restore_archive_to("nope-123", &alt).is_err());
+
         let _ = std::fs::remove_dir_all(bank.root.parent().unwrap());
     }
 }
