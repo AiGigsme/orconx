@@ -119,6 +119,21 @@ pub fn parse_ollama_loaded(body: &str) -> Vec<String> {
     out
 }
 
+pub fn parse_ollama_loaded_sizes(body: &str) -> Vec<(String, Option<u64>)> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(models) = v.get("models").and_then(Value::as_array) {
+        for m in models {
+            if let Some(name) = m.get("name").and_then(Value::as_str) {
+                out.push((name.to_string(), m.get("size").and_then(Value::as_u64)));
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_ollama_chat(body: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("parse chat reply: {e}"))?;
     if let Some(err) = v.get("error").and_then(Value::as_str) {
@@ -214,6 +229,17 @@ impl<'a> Client<'a> {
         }
     }
 
+    /// Loaded models with on-disk/RAM sizes (Ollama only; empty elsewhere).
+    pub fn loaded_detailed(&self) -> Vec<(String, Option<u64>)> {
+        if self.ep.kind != Kind::Ollama {
+            return Vec::new();
+        }
+        match self.get("/api/ps", PROBE_TIMEOUT) {
+            Ok(r) if r.status == 200 => parse_ollama_loaded_sizes(&r.body),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn chat(&self, model: &str, messages: &[ChatMsg]) -> Result<String, String> {
         let msgs: Vec<Value> = messages
             .iter()
@@ -284,6 +310,19 @@ impl<'a> Rig<'a> {
             if ep.kind == Kind::Ollama {
                 for name in self.client(ep).loaded() {
                     out.push(format!("{} ({})", name, ep.name));
+                }
+            }
+        }
+        out
+    }
+
+    /// (name, endpoint, size_bytes) for every loaded Ollama model.
+    pub fn loaded_detailed_all(&self) -> Vec<(String, String, Option<u64>)> {
+        let mut out = Vec::new();
+        for ep in &self.cfg.endpoints {
+            if ep.kind == Kind::Ollama {
+                for (name, size) in self.client(ep).loaded_detailed() {
+                    out.push((name, ep.name.clone(), size));
                 }
             }
         }

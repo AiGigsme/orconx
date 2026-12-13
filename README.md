@@ -16,7 +16,8 @@ localhost dashboard.
 ```sh
 cargo build --release
 ./target/release/orcon init     # probe endpoints, write ~/.orcon/config.json, pick a default model
-./target/release/orcon doctor   # endpoint health + legacy ~/tools audit
+./target/release/orcon doctor   # endpoint health + RAM headroom + legacy ~/tools audit
+./target/release/orcon doctor --fit 24   # will a 24GB model fit on this rig right now?
 ./target/release/orcon models   # what can this rig run?
 ./target/release/orcon chat     # REPL (or: orcon chat -m qwen3:8b "hello")
 ./target/release/orcon serve    # dashboard + API on http://127.0.0.1:8788
@@ -32,7 +33,7 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | Command | What it does |
 |---|---|
 | `orcon init [--force]` | Probe candidate endpoints, write config, pick defaults |
-| `orcon doctor [--tools-dir DIR]` | PASS/WARN/FAIL checks: config, endpoints, models, loaded models, serve-port bind, and the legacy `~/tools` audit (level score staleness, jobs file validity, knowledge memory, authorize ledger, results log). Exit 1 if any FAIL |
+| `orcon doctor [--tools-dir DIR] [--fit GB]` | PASS/WARN/FAIL checks: config, endpoints, models, loaded models, **RAM headroom** (total/resident/free/available/swap, loaded-model GB, top resident processes; `--fit GB` answers "will a GB-gigabyte model fit alongside current residents?"), serve-port bind, and the legacy `~/tools` audit (level score staleness, jobs file validity, knowledge memory, authorize ledger, results log). Exit 1 if any FAIL. Warn-only: doctor never kills anything |
 | `orcon models [--endpoint NAME]` | List models across reachable endpoints (name, endpoint, size) |
 | `orcon status` | Compact endpoint health + model/loaded summary |
 | `orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. Without `--session`, history is in-session only; with it, history persists in the memory bank across restarts |

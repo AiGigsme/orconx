@@ -194,11 +194,196 @@ pub fn default_tools_dir() -> PathBuf {
     PathBuf::from(home).join("tools")
 }
 
+/// RAM snapshot for "will this model fit?" questions. `available_gb` is
+/// what a new model could actually take: free + reclaimable pages
+/// (macOS: free+inactive+speculative+purgeable; Linux: MemAvailable).
+/// `free_gb` keeps the legacy tool's definition (total − resident).
+#[derive(Debug, Clone)]
+pub struct RamInfo {
+    pub total_gb: f64,
+    pub resident_gb: f64,
+    pub free_gb: f64,
+    pub available_gb: f64,
+    pub swap_used_gb: f64,
+}
+
+const GB: f64 = 1_073_741_824.0;
+/// Safety margin kept aside in fit verdicts (system + apps need breathing room).
+pub const FIT_SAFETY_GB: f64 = 2.0;
+
+pub fn parse_vm_stat(text: &str) -> Option<(f64, std::collections::BTreeMap<String, u64>)> {
+    let mut page_size: f64 = 4096.0;
+    let mut stats = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        if lower.contains("page size of") {
+            if let Some(rest) = lower.split("page size of").nth(1) {
+                if let Some(n) = rest.split_whitespace().next() {
+                    page_size = n
+                        .trim_end_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .ok()?;
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k
+                .trim()
+                .to_lowercase()
+                .replace("pages ", "")
+                .replace(" down", "");
+            let val = v.trim().trim_end_matches('.').replace(' ', "");
+            if let Ok(n) = val.parse::<u64>() {
+                stats.insert(key, (n as f64 * page_size) as u64);
+            }
+        }
+    }
+    if stats.is_empty() {
+        None
+    } else {
+        Some((page_size, stats))
+    }
+}
+
+pub fn ram_from_vm_stat(
+    total_bytes: u64,
+    stats: &std::collections::BTreeMap<String, u64>,
+    swap_used_bytes: u64,
+) -> RamInfo {
+    let get = |k: &str| *stats.get(k).unwrap_or(&0) as f64 / GB;
+    let resident = get("active") + get("wired");
+    let total = total_bytes as f64 / GB;
+    let available = get("free") + get("inactive") + get("speculative") + get("purgeable");
+    RamInfo {
+        total_gb: total,
+        resident_gb: resident,
+        free_gb: (total - resident).max(0.0),
+        available_gb: available,
+        swap_used_gb: swap_used_bytes as f64 / GB,
+    }
+}
+
+/// Linux `/proc/meminfo` parser (dead code on macOS builds; used on Linux).
+#[allow(dead_code)]
+pub fn parse_meminfo(text: &str) -> Option<RamInfo> {
+    let get = |key: &str| -> Option<f64> {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix(key) {
+                let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024.0 / GB);
+            }
+        }
+        None
+    };
+    let total = get("MemTotal:")?;
+    let free = get("MemFree:")?;
+    let available = get("MemAvailable:")?;
+    let swap_used = get("SwapTotal:").unwrap_or(0.0) - get("SwapFree:").unwrap_or(0.0);
+    Some(RamInfo {
+        total_gb: total,
+        resident_gb: (total - available).max(0.0),
+        free_gb: free,
+        available_gb: available,
+        swap_used_gb: swap_used.max(0.0),
+    })
+}
+
+fn run_capture(cmd: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(cmd[0])
+        .args(&cmd[1..])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_swapusage(text: &str) -> f64 {
+    // macOS: "total = 2048.00M  used = 834.50M  free = ..."
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for (i, t) in tokens.iter().enumerate() {
+        if *t == "used" {
+            if let Some(v) = tokens.get(i + 2) {
+                let num: f64 = v.trim_end_matches(['M', 'G']).parse().unwrap_or(0.0);
+                return if v.ends_with('G') { num } else { num / 1024.0 };
+            }
+        }
+    }
+    0.0
+}
+
+pub fn probe_ram() -> Option<RamInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        let total: u64 = run_capture(&["sysctl", "-n", "hw.memsize"])?
+            .trim()
+            .parse()
+            .ok()?;
+        let vm = run_capture(&["vm_stat"])?;
+        let (_page, stats) = parse_vm_stat(&vm)?;
+        let swap_gb = run_capture(&["sysctl", "-n", "vm.swapusage"])
+            .map(|s| parse_swapusage(&s))
+            .unwrap_or(0.0);
+        return Some(ram_from_vm_stat(total, &stats, (swap_gb * GB) as u64));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        return parse_meminfo(&text);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// "Will a model of `target_gb` fit?" — Pass only with the safety margin
+/// to spare; Warn if it fits only by leaning on reclaimable pages/swap.
+pub fn fit_status(available_gb: f64, target_gb: f64) -> Status {
+    if available_gb - FIT_SAFETY_GB >= target_gb {
+        Status::Pass
+    } else if available_gb >= target_gb {
+        Status::Warn
+    } else {
+        Status::Fail
+    }
+}
+
+pub fn parse_ps_hogs(text: &str, limit: usize) -> Vec<(String, f64)> {
+    let mut procs: Vec<(String, f64)> = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut tokens = line.split_whitespace();
+        let _pid = tokens.next();
+        let Some(rss_token) = tokens.next() else {
+            continue;
+        };
+        let Ok(rss_kb) = rss_token.parse::<f64>() else {
+            continue;
+        };
+        let comm_owned = tokens.collect::<Vec<_>>().join(" ");
+        let comm = comm_owned.as_str();
+        let name = comm.rsplit('/').next().unwrap_or(comm).to_string();
+        procs.push((name, rss_kb * 1024.0 / GB));
+    }
+    procs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    procs.truncate(limit);
+    procs
+}
+
+pub fn probe_hogs(limit: usize) -> Vec<(String, f64)> {
+    match run_capture(&["ps", "-axo", "pid,rss,comm"]) {
+        Some(text) => parse_ps_hogs(&text, limit),
+        None => Vec::new(),
+    }
+}
+
 pub fn run_doctor(
     cfg: &Config,
     config_path: Option<&Path>,
     tools_dir: &Path,
     serve_port: u16,
+    fit_gb: Option<f64>,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     let rig = Rig { cfg };
@@ -261,6 +446,76 @@ pub fn run_doctor(
             format!("loaded: {}", loaded.join(", "))
         },
     ));
+
+    // RAM headroom (warn-only reporting — doctor never kills anything).
+    // Thresholds inherited from the retired Magnitude memory guard:
+    // available < 4GB or swap > 2GB is tight; < 2GB or swap > 4GB is full.
+    match probe_ram() {
+        Some(ram) => {
+            let loaded_gb: f64 = rig
+                .loaded_detailed_all()
+                .iter()
+                .filter_map(|(_, _, size)| *size)
+                .sum::<u64>() as f64
+                / GB;
+            let status = if ram.available_gb < 2.0 || ram.swap_used_gb > 4.0 {
+                Status::Fail
+            } else if ram.available_gb < 4.0 || ram.swap_used_gb > 2.0 {
+                Status::Warn
+            } else {
+                Status::Pass
+            };
+            let loaded_note = if loaded_gb > 0.0 {
+                format!(", ollama loaded {loaded_gb:.1}GB")
+            } else {
+                String::new()
+            };
+            checks.push(Check::new(
+                "rig RAM headroom",
+                status,
+                format!(
+                    "{:.1}GB total, {:.1}GB resident, {:.1}GB free → ≈{:.1}GB available for new models, swap {:.2}GB{loaded_note}",
+                    ram.total_gb, ram.resident_gb, ram.free_gb, ram.available_gb, ram.swap_used_gb
+                ),
+            ));
+            if let Some(target) = fit_gb {
+                let st = fit_status(ram.available_gb, target);
+                let verdict = match st {
+                    Status::Pass => "fits with the safety margin to spare",
+                    Status::Warn => "fits only by leaning on reclaimable pages — expect swap/slowdowns",
+                    Status::Fail => "does NOT fit alongside current residents — unload something first (e.g. `ollama stop <model>`) or raise available RAM",
+                };
+                checks.push(Check::new(
+                    &format!("model fit ({target}GB)"),
+                    st,
+                    format!(
+                        "needs {target:.1}GB; available ≈{:.1}GB (after {:.0}GB safety margin: {:.1}GB loanable) — {verdict}",
+                        ram.available_gb,
+                        FIT_SAFETY_GB,
+                        (ram.available_gb - FIT_SAFETY_GB).max(0.0)
+                    ),
+                ));
+            }
+            let hogs = probe_hogs(4);
+            if !hogs.is_empty() {
+                let detail = hogs
+                    .iter()
+                    .map(|(name, gb)| format!("{name} {gb:.1}GB"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                checks.push(Check::new(
+                    "largest resident processes",
+                    Status::Pass,
+                    format!("top: {detail}"),
+                ));
+            }
+        }
+        None => checks.push(Check::new(
+            "rig RAM headroom",
+            Status::Warn,
+            "RAM probe unsupported on this platform (macOS/Linux supported)".to_string(),
+        )),
+    }
 
     // Serve-port bind probe (bind then release; proves `orcon serve` can start).
     match std::net::TcpListener::bind(("127.0.0.1", serve_port)) {
@@ -356,5 +611,65 @@ mod tests {
             .unwrap();
         assert_eq!(jobs.status, Status::Pass);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm_stat_parse_and_ram_math() {
+        // 16KiB pages: free 0.25GB, active 16GB, wired 16GB (resident 32),
+        // inactive 8GB, speculative 1GB, purgeable 1GB on a 64GB rig.
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                    Pages free: 16384.\nPages active: 1048576.\nPages inactive: 524288.\n\
+                    Pages speculative: 65536.\nPages wired down: 1048576.\nPages purgeable: 65536.\n";
+        let (page, stats) = parse_vm_stat(text).unwrap();
+        assert_eq!(page, 16384.0);
+        let total = (64.0 * GB) as u64;
+        let ram = ram_from_vm_stat(total, &stats, 0);
+        assert!((ram.total_gb - 64.0).abs() < 0.01);
+        assert!((ram.resident_gb - 32.0).abs() < 0.01);
+        assert!((ram.free_gb - 32.0).abs() < 0.01);
+        // available = free + inactive + speculative + purgeable = 0.25+8+1+1
+        assert!((ram.available_gb - 10.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn meminfo_parse() {
+        let text = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\n\
+                    MemAvailable:    8192000 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n";
+        let ram = parse_meminfo(text).unwrap();
+        assert!((ram.total_gb - 15.625).abs() < 0.01);
+        assert!((ram.available_gb - 7.8125).abs() < 0.01);
+        assert!((ram.swap_used_gb - 1.0).abs() < 0.01);
+        assert!(parse_meminfo("nothing here").is_none());
+    }
+
+    #[test]
+    fn fit_verdict_boundaries() {
+        // 24GB model: needs available-2 >= 24 to pass cleanly.
+        assert_eq!(fit_status(27.0, 24.0), Status::Pass);
+        assert_eq!(fit_status(26.0, 24.0), Status::Pass);
+        assert_eq!(fit_status(25.0, 24.0), Status::Warn);
+        assert_eq!(fit_status(24.0, 24.0), Status::Warn);
+        assert_eq!(fit_status(23.9, 24.0), Status::Fail);
+    }
+
+    #[test]
+    fn ps_hogs_parse() {
+        let text = "  PID RSS COMM\n  111 1048576 /Applications/Ollama.app/llama-server\n  222 524288 python3\n  333 2048 zsh\n";
+        let hogs = parse_ps_hogs(text, 2);
+        assert_eq!(hogs.len(), 2);
+        assert_eq!(hogs[0].0, "llama-server");
+        assert!((hogs[0].1 - 1.0).abs() < 0.01);
+        assert_eq!(hogs[1].0, "python3");
+    }
+
+    #[test]
+    fn swapusage_parse() {
+        assert!(
+            (parse_swapusage("total = 2048.00M  used = 834.50M  free = 1213.50M (encrypted)")
+                - 834.50 / 1024.0)
+                .abs()
+                < 0.01
+        );
+        assert!((parse_swapusage("total = 4.00G  used = 1.50G  free = 2.50G") - 1.5).abs() < 0.01);
     }
 }

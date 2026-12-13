@@ -27,7 +27,10 @@ OrCon — orchestrator/constructor for any Ollama / local-LLM rig
 
 USAGE:
   orcon init [--force]              probe endpoints, write config, pick a default model
-  orcon doctor [--tools-dir DIR]    rig health + legacy ~/tools audit (exit 1 on any FAIL)
+  orcon doctor [--tools-dir DIR] [--fit GB]
+                                    rig health (incl. RAM headroom; --fit checks whether a
+                                    model of GB gigabytes fits current residents) + legacy
+                                    ~/tools audit (exit 1 on any FAIL). Warn-only: never kills
   orcon models [--endpoint NAME]    list models across reachable endpoints
   orcon status                      compact endpoint + model summary
   orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [PROMPT...]
@@ -59,6 +62,7 @@ struct Args {
     host: Option<String>,
     port: Option<u16>,
     tools_dir: Option<PathBuf>,
+    fit_gb: Option<f64>,
     force: bool,
     positionals: Vec<String>,
 }
@@ -73,6 +77,7 @@ fn parse_args() -> Args {
         host: None,
         port: None,
         tools_dir: None,
+        fit_gb: None,
         force: false,
         positionals: Vec::new(),
     };
@@ -90,6 +95,7 @@ fn parse_args() -> Args {
             "--host" => args.host = value(&mut i),
             "--port" => args.port = value(&mut i).and_then(|v| v.parse().ok()),
             "--tools-dir" => args.tools_dir = value(&mut i).map(PathBuf::from),
+            "--fit" => args.fit_gb = value(&mut i).and_then(|v| v.parse().ok()),
             "--force" => args.force = true,
             "-h" | "--help" | "help" => args.command = "help".to_string(),
             other => args.positionals.push(other.to_string()),
@@ -226,7 +232,7 @@ fn cmd_doctor(args: &Args) -> i32 {
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(8788);
-    let checks = doctor::run_doctor(&cfg, used.as_deref(), &tools_dir, port);
+    let checks = doctor::run_doctor(&cfg, used.as_deref(), &tools_dir, port, args.fit_gb);
     let mut fails = 0;
     for c in &checks {
         if c.status == Status::Fail {
