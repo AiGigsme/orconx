@@ -41,7 +41,12 @@ USAGE:
                                     (session `default`, or NAME); --ephemeral opts out
                                     opts out for one-off chats
   orcon remember <TEXT...>          append a fact to the portable memory bank (~/.orcon/memory)
-  orcon recall [QUERY...]           search the memory bank (no query: most recent facts)
+  orcon recall [QUERY...]           search the memory bank (facts + tasks + sessions)
+  orcon log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]...
+                                    store a small task-oriented memory entry for rebuilds
+                                    (also auto-created, distilled, from persisted chats)
+  orcon tasks [QUERY...]            list task-memory entries (compact bullets)
+  orcon task <N>                    show full task entry N
   orcon sessions                    list saved chat sessions in the memory bank
   orcon xray                        behind-the-curtain monitor: LLM/agent processes, ports,
                                     RAM, launch agents, cron (also at serve dashboard + /api/xray)
@@ -381,16 +386,28 @@ fn cmd_chat(args: &Args) -> i32 {
             }
         }
     };
+    // Task-oriented memory: distill every persisted exchange into a small
+    // bullet-point task entry (request/results/actions/links/builds).
+    let taskify = |user: &str, reply: &str, model: &str| {
+        if let Some(name) = &effective_session {
+            let draft = memory::distill_exchange(user, reply, model, name);
+            if let Err(e) = bank.append_task(&draft) {
+                eprintln!("warning: could not save task memory: {e}");
+            }
+        }
+    };
 
     if !args.positionals.is_empty() {
         let prompt = args.positionals.join(" ");
         let mut messages = history.clone();
         messages.push(ChatMsg::user(prompt.clone()));
         return match rig.chat(args.endpoint.as_deref(), args.model.as_deref(), &messages) {
-            Ok((_ep, _model, reply)) => {
+            Ok((_ep, model_name, reply)) => {
+                let user_text = prompt.clone();
                 history.push(ChatMsg::user(prompt));
                 history.push(ChatMsg::assistant(reply.clone()));
                 persist(&history);
+                taskify(&user_text, &reply, &model_name);
                 println!("{reply}");
                 0
             }
@@ -459,6 +476,7 @@ fn cmd_chat(args: &Args) -> i32 {
             _ => {}
         }
 
+        let user_text = line.clone();
         history.push(ChatMsg::user(line));
         let mut messages: Vec<ChatMsg> = Vec::new();
         if let Some(s) = &system_prompt {
@@ -470,8 +488,9 @@ fn cmd_chat(args: &Args) -> i32 {
             model_override.as_deref(),
             &messages,
         ) {
-            Ok((_ep, _model, reply)) => {
+            Ok((_ep, model_name, reply)) => {
                 println!("{reply}");
+                taskify(&user_text, &reply, &model_name);
                 history.push(ChatMsg::assistant(reply));
                 persist(&history);
             }
@@ -482,6 +501,139 @@ fn cmd_chat(args: &Args) -> i32 {
         }
     }
     0
+}
+
+fn cmd_log_task(args: &Args) -> i32 {
+    let mut title = String::new();
+    let mut request = String::new();
+    let mut results: Vec<String> = Vec::new();
+    let mut actions: Vec<String> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    let mut builds: Vec<String> = Vec::new();
+    let mut meta = String::new();
+    let tokens = &args.positionals;
+    let mut i = 0;
+    while i < tokens.len() {
+        let next = |i: &mut usize| -> String {
+            *i += 1;
+            tokens.get(*i).cloned().unwrap_or_default()
+        };
+        match tokens[i].as_str() {
+            "--title" => title = next(&mut i),
+            "--request" => request = next(&mut i),
+            "--result" => results.push(next(&mut i)),
+            "--action" => actions.push(next(&mut i)),
+            "--link" => links.push(next(&mut i)),
+            "--build" => builds.push(next(&mut i)),
+            "--meta" => meta = next(&mut i),
+            other => {
+                if title.is_empty() {
+                    title = other.to_string();
+                } else if request.is_empty() {
+                    request = other.to_string();
+                }
+            }
+        }
+        i += 1;
+    }
+    if title.is_empty() && request.is_empty() && results.is_empty() {
+        eprintln!(
+            "usage: orcon log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]..."
+        );
+        return 1;
+    }
+    if title.is_empty() {
+        title = memory::derive_title(&request);
+    }
+    if meta.is_empty() {
+        meta = "source manual".to_string();
+        if let Some(m) = &args.model {
+            meta.push_str(&format!(" · model {m}"));
+        }
+    }
+    let draft = memory::TaskDraft {
+        title,
+        request,
+        results,
+        actions,
+        links,
+        builds,
+        meta,
+    };
+    let bank = memory::Bank::new();
+    match bank.append_task(&draft) {
+        Ok(idx) => {
+            println!("logged task #{idx} in {}", bank.tasks_path().display());
+            if let Some(entry) = bank.tasks().iter().find(|t| t.idx == idx) {
+                print!("{}", memory::render_task(entry, true));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_tasks(args: &Args) -> i32 {
+    let bank = memory::Bank::new();
+    let tasks = bank.tasks();
+    let query = args.positionals.join(" ").to_lowercase();
+    let terms: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+    let filtered: Vec<&memory::TaskEntry> = tasks
+        .iter()
+        .filter(|t| {
+            if terms.is_empty() {
+                return true;
+            }
+            let hay = format!(
+                "{} {} {} {} {} {} {}",
+                t.title,
+                t.request,
+                t.results.join(" "),
+                t.actions.join(" "),
+                t.links.join(" "),
+                t.builds.join(" "),
+                t.meta
+            )
+            .to_lowercase();
+            terms.iter().any(|term| hay.contains(term))
+        })
+        .collect();
+    if filtered.is_empty() {
+        println!(
+            "(no task entries match — log one with: orcon log-task <TITLE> --result <bullet>)"
+        );
+        return 0;
+    }
+    for e in filtered {
+        print!("{}", memory::render_task(e, false));
+        println!();
+    }
+    0
+}
+
+fn cmd_task_show(args: &Args) -> i32 {
+    let Some(n_s) = args.positionals.first() else {
+        eprintln!("usage: orcon task <N>  (see: orcon tasks)");
+        return 1;
+    };
+    let Ok(n) = n_s.parse::<usize>() else {
+        eprintln!("error: task number expected, got '{n_s}'");
+        return 1;
+    };
+    let bank = memory::Bank::new();
+    match bank.tasks().iter().find(|t| t.idx == n) {
+        Some(entry) => {
+            print!("{}", memory::render_task(entry, true));
+            0
+        }
+        None => {
+            eprintln!("error: no task #{n} (have {})", bank.tasks().len());
+            1
+        }
+    }
 }
 
 fn cmd_remember(args: &Args) -> i32 {
@@ -580,6 +732,9 @@ fn run() -> i32 {
         "doctor" => cmd_doctor(&args),
         "models" => cmd_models(&args),
         "chat" => cmd_chat(&args),
+        "log-task" => cmd_log_task(&args),
+        "tasks" => cmd_tasks(&args),
+        "task" => cmd_task_show(&args),
         "remember" => cmd_remember(&args),
         "recall" => cmd_recall(&args),
         "sessions" => cmd_sessions(),

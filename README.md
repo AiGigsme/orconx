@@ -38,24 +38,46 @@ model (embedding models excluded; coder/chat families preferred). Re-run with `-
 | `orcon status` | Compact endpoint health + model/loaded summary |
 | `orcon chat [-m MODEL] [--endpoint NAME] [--session NAME] [--ephemeral] [PROMPT...]` | One-shot when a prompt is given; otherwise a REPL over stdin (pipeable). REPL: `/help /models /model [NAME] /system [TEXT] /clear /exit`. **History persists by default** in the `default` session (or `--session NAME`); `--ephemeral` (or `--session ""`) opts out |
 | `orcon remember <TEXT...>` | Append a timestamped fact to the memory bank |
-| `orcon recall [QUERY...]` | Search the memory bank (facts + saved sessions); no query = most recent facts |
+| `orcon recall [QUERY...]` | Search the memory bank (tasks + facts + saved sessions); no query = most recent facts |
 | `orcon sessions` | List saved chat sessions (name, message count, updated) |
+| `orcon log-task <TITLE> [--request R] [--result B]... [--action A]... [--link U]... [--build B]...` | Store a small task-oriented memory entry (bullets + actions/links/build info for rebuilds). Persisted chats auto-create these, distilled |
+| `orcon tasks [QUERY...]` / `orcon task <N>` | List task entries compactly (optional filter) / show entry N in full |
 | `orcon xray` (alias `monitor`) | Behind-the-curtain monitor: categorized processes (LLM runtimes, agent runtimes like Hermes/OpenClaw, rig apps, local servers + ports), RAM, launch agents, cron, endpoints, loaded models |
 | `orcon serve [--host H] [--port N]` | Admin dashboard at `/`: rig status, **live X-Ray panel** (auto-refresh 5s, identical processes grouped), **Memory bank panel** (recent facts, saved sessions, Remember/Recall boxes), chat with model dropdown + Load button + session field (prefilled `dashboard` — chats save by default; clear it for ephemeral). JSON API: `GET /api/status`, `GET /api/models`, `GET /api/xray`, `GET /api/memory`, `POST /api/load`, `POST /api/remember`, `POST /api/recall`, `POST /api/chat {"model":…,"endpoint":…,"session":…,"messages":[…]}`; `GET /healthz`. Thread per connection — a long cold model load no longer freezes the page. Unknown-model note: "loaded: none" is normal — Ollama loads on first chat/`/api/load` and unloads after ~5 min idle |
 
-## Memory bank (persistence without restarting from scratch)
+## Memory bank (task-oriented persistence without restarting from scratch)
 
-Chat history and facts persist under `$ORCON_HOME/memory/` (default `~/.orcon/memory/`):
-`facts.md` (appended by `orcon remember`) and `sessions/<name>.json` (written after
-every exchange). **Persistence is on by default:** CLI chat with no `--session` saves to
-`default`, dashboard/API chat with no `session` saves to `dashboard` — resumed
-automatically next time. Opt out per-chat with `--ephemeral` / `--session ""` (CLI) or an
-empty session field/string (dashboard/API), so a quick question never silently vanishes
-from memory by accident — and never lands there by accident either. Point `ORCON_HOME`
-at any folder — a synced dir, an external drive — and the config, sessions, and facts
-travel with the rig. No database, no server.
-`orcon doctor` reports bank status (facts/sessions counts; WARN only while the bank has
-never been written to). This replaces the fragile terminal-era chain
+The bank under `$ORCON_HOME/memory/` (default `~/.orcon/memory/`) has three layers:
+
+- **`tasks.md` — task-oriented memory (the rebuild layer).** Every persisted chat exchange
+  is auto-distilled into one small entry: the request, ≤5 bullet-point results, concrete
+  actions, links, and build info extracted from the conversation (deterministic extraction,
+  no extra LLM call). Example:
+
+  ```markdown
+  ## #3 2026-12-13T15:40:24Z — how long to reach the sun current tech satelite
+  - request: how long to reach the sun current tech satelite
+  - result: Parker Solar Probe first close approach after 7 years (gravity assists)
+  - result: Realistic missions take 7-10 years to reach the Sun's vicinity
+  - meta: model qwen3:8b · session dashboard · source chat
+  ```
+
+  Log build/session work the same way by hand:
+  `orcon log-task "OrCon 0.5.1 green dot" --result "dot turns green when loaded" --build "cargo test 29/29" --link https://github.com/AiGigsme/orcon/commit/39f70b2`
+  then read it back with `orcon tasks [query]` / `orcon task <N>` — a fresh session can
+  rebuild exactly what was done, where, and how to verify it, from a few lines.
+- **`sessions/<name>.json`** — full raw chat transcripts, written after every exchange
+  and resumed automatically. **Persistence is on by default:** CLI chat with no
+  `--session` saves to `default`, dashboard/API chat with no `session` saves to
+  `dashboard`. Opt out per-chat with `--ephemeral` / `--session ""` (CLI) or an empty
+  session field/string (dashboard/API).
+- **`facts.md`** — quick appended facts from `orcon remember` (keep them short).
+
+`orcon recall <topic>` searches all three layers (task bullets included, tagged
+`task:#N <title>`). Point `ORCON_HOME` at any folder — a synced dir, an external drive —
+and config, tasks, sessions, and facts travel with the rig. No database, no server.
+`orcon doctor` reports bank status (facts/sessions/tasks counts; WARN only while the bank
+has never been written to). This replaces the fragile terminal-era chain
 (`session_carryover.json` + scheduler jobs + heartbeat state files) with plain files the
 binary reads and writes itself; the legacy audit in `doctor` still reports that stack's
 health without depending on it.

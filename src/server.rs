@@ -236,11 +236,20 @@ async function loadMemory(){
   try{
     const r = await fetch("/api/memory",{headers: token?{"x-orcon-token":token}:{}});
     const j = await r.json();
-    let h = `<p><span class="cat">Bank:</span> ${esc(j.root)} — ${j.facts_total} fact(s), ${(j.sessions||[]).length} session(s)</p>`;
+    let h = `<p><span class="cat">Bank:</span> ${esc(j.root)} — ${j.tasks_total||0} task(s), ${j.facts_total} fact(s), ${(j.sessions||[]).length} session(s)</p>`;
+    if(j.tasks_recent && j.tasks_recent.length){
+      h += `<p><span class="cat">Task memory (auto-distilled bullets)</span></p>` + j.tasks_recent.map(t=>{
+        const rows = (t.results||[]).slice(0,3).map(r=>`<div>&nbsp;&nbsp;- ${esc(r)}</div>`).join("");
+        const acts = (t.actions||[]).map(a=>`<div>&nbsp;&nbsp;action: ${esc(a)}</div>`).join("");
+        const links = (t.links||[]).map(l=>`<div>&nbsp;&nbsp;link: ${esc(l)}</div>`).join("");
+        const builds = (t.builds||[]).map(b=>`<div>&nbsp;&nbsp;build: ${esc(b)}</div>`).join("");
+        return `<div><b>#${t.idx} ${esc(t.title)}</b>${rows}${acts}${links}${builds}</div>`;
+      }).join("");
+    }
     if(j.facts_recent && j.facts_recent.length){
       h += `<p><span class="cat">Recent facts</span></p>` + j.facts_recent.map(f=>`<div>• ${esc(f)}</div>`).join("");
-    } else {
-      h += `<p>Empty — use Remember below, or chat with a session name to start persisting history.</p>`;
+    } else if(!j.tasks_recent || !j.tasks_recent.length) {
+      h += `<p>Empty — chats save automatically as task entries; use Remember below for quick facts.</p>`;
     }
     if(j.sessions && j.sessions.length){
       h += `<p><span class="cat">Saved chat sessions</span></p>` + j.sessions.map(s=>`<div>● ${esc(s.name)} — ${s.messages} messages · ${esc(s.updated)}</div>`).join("");
@@ -445,10 +454,20 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
             match rig.chat(endpoint.as_deref(), model.as_deref(), &messages) {
                 Ok((ep_name, model_name, reply)) => {
                     if let Some(name) = &session_name {
+                        let user_text = new_messages
+                            .last()
+                            .map(|m| m.content.clone())
+                            .unwrap_or_default();
                         history.extend(new_messages);
                         history.push(ChatMsg::assistant(reply.clone()));
                         if let Err(e) = bank.save_session(name, &history) {
                             eprintln!("warning: could not persist session {name}: {e}");
+                        }
+                        // Task-oriented memory: distilled bullet entry per exchange.
+                        let draft =
+                            crate::memory::distill_exchange(&user_text, &reply, &model_name, name);
+                        if let Err(e) = bank.append_task(&draft) {
+                            eprintln!("warning: could not save task memory: {e}");
                         }
                     }
                     json_response(
@@ -504,6 +523,20 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
             let bank = crate::memory::Bank::new();
             let facts = bank.facts();
             let recent: Vec<String> = facts.iter().rev().take(20).rev().cloned().collect();
+            let tasks = bank.tasks();
+            let tasks_recent: Vec<Value> = tasks
+                .iter()
+                .rev()
+                .take(5)
+                .rev()
+                .map(|t| {
+                    json!({
+                        "idx": t.idx, "ts": t.ts, "title": t.title,
+                        "request": t.request, "results": t.results,
+                        "actions": t.actions, "links": t.links, "builds": t.builds,
+                    })
+                })
+                .collect();
             json_response(
                 stream,
                 200,
@@ -511,6 +544,8 @@ fn handle(stream: &mut TcpStream, cfg: &Config, token: Option<&str>) {
                     "root": bank.root.display().to_string(),
                     "facts_total": facts.len(),
                     "facts_recent": recent,
+                    "tasks_total": tasks.len(),
+                    "tasks_recent": tasks_recent,
                     "sessions": bank.list_sessions().iter().map(|s| json!({
                         "name": s.name,
                         "messages": s.messages,

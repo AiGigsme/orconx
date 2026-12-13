@@ -533,15 +533,16 @@ pub fn run_doctor(
 
     // Portable memory bank (ORCON_HOME/memory): persistent chat sessions + facts.
     let bank = Bank::new();
-    let (exists, facts, sessions) = bank.status();
-    if exists && (facts > 0 || sessions > 0) {
+    let (exists, facts, sessions, tasks) = bank.status();
+    if exists && (facts > 0 || sessions > 0 || tasks > 0) {
         checks.push(Check::new(
             "memory bank",
             Status::Pass,
             format!(
-                "{} fact(s), {} session(s) under {} (portable via ORCON_HOME)",
+                "{} fact(s), {} session(s), {} task(s) under {} (portable via ORCON_HOME)",
                 facts,
                 sessions,
+                tasks,
                 bank.root.display()
             ),
         ));

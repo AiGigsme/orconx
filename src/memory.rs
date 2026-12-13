@@ -213,6 +213,24 @@ impl Bank {
         for line in self.facts() {
             out.push(("facts".to_string(), line));
         }
+        for t in self.tasks() {
+            let src = format!("task:#{} {}", t.idx, t.title);
+            if !t.request.is_empty() {
+                out.push((src.clone(), format!("request: {}", t.request)));
+            }
+            for r in &t.results {
+                out.push((src.clone(), format!("result: {r}")));
+            }
+            for a in &t.actions {
+                out.push((src.clone(), format!("action: {a}")));
+            }
+            for l in &t.links {
+                out.push((src.clone(), format!("link: {l}")));
+            }
+            for b in &t.builds {
+                out.push((src.clone(), format!("build: {b}")));
+            }
+        }
         for info in self.list_sessions() {
             if let Ok(Some(messages)) = self.load_session(&info.name) {
                 for m in messages {
@@ -271,10 +289,75 @@ impl Bank {
         hits
     }
 
-    pub fn status(&self) -> (bool, usize, usize) {
-        // (bank exists at all, fact lines, session count)
+    pub fn status(&self) -> (bool, usize, usize, usize) {
+        // (bank exists at all, fact lines, session count, task count)
         let exists = self.root.exists();
-        (exists, self.facts().len(), self.list_sessions().len())
+        (
+            exists,
+            self.facts().len(),
+            self.list_sessions().len(),
+            self.tasks().len(),
+        )
+    }
+
+    pub fn tasks_path(&self) -> PathBuf {
+        self.root.join("tasks.md")
+    }
+
+    pub fn tasks(&self) -> Vec<TaskEntry> {
+        match std::fs::read_to_string(self.tasks_path()) {
+            Ok(text) => parse_tasks(&text),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Append one structured task entry; returns its 1-based index.
+    /// This is the rebuild-oriented memory unit: request, bullet results,
+    /// concrete actions, links, and build info — small enough to reload.
+    pub fn append_task(&self, draft: &TaskDraft) -> Result<usize, String> {
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| format!("create {}: {e}", self.root.display()))?;
+        let idx = self.tasks().len() + 1;
+        let path = self.tasks_path();
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut block = String::new();
+        if !existing.is_empty() {
+            block.push('\n');
+        }
+        block.push_str(&format!(
+            "## #{idx} {} — {}\n",
+            format_ts(now_unix()),
+            single_line(&draft.title, 120)
+        ));
+        let mut line = |key: &str, val: &str| {
+            let v = single_line(val, 500);
+            if !v.is_empty() {
+                block.push_str(&format!("- {key}: {v}\n"));
+            }
+        };
+        line("request", &draft.request);
+        for r in &draft.results {
+            line("result", r);
+        }
+        for a in &draft.actions {
+            line("action", a);
+        }
+        for l in &draft.links {
+            line("link", l);
+        }
+        for b in &draft.builds {
+            line("build", b);
+        }
+        line("meta", &draft.meta);
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        let mut f = opts
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        f.write_all(block.as_bytes())
+            .map_err(|e| format!("append task: {e}"))?;
+        Ok(idx)
     }
 }
 
@@ -282,6 +365,354 @@ impl Default for Bank {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A distilled, rebuild-oriented task entry (see tasks.md format).
+#[derive(Debug, Clone, Default)]
+pub struct TaskDraft {
+    pub title: String,
+    pub request: String,
+    pub results: Vec<String>,
+    pub actions: Vec<String>,
+    pub links: Vec<String>,
+    pub builds: Vec<String>,
+    pub meta: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskEntry {
+    pub idx: usize,
+    pub ts: String,
+    pub title: String,
+    pub request: String,
+    pub results: Vec<String>,
+    pub actions: Vec<String>,
+    pub links: Vec<String>,
+    pub builds: Vec<String>,
+    pub meta: String,
+}
+
+fn single_line(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&flat, max_chars)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Title from a request: first words, punctuation trimmed, ≤60 chars.
+pub fn derive_title(request: &str) -> String {
+    let flat = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flat.trim_end_matches(['?', '!', '.']);
+    // Accumulate whole words up to the 60-char budget.
+    let mut title = String::new();
+    for w in flat.split_whitespace() {
+        let next_len = if title.is_empty() {
+            w.chars().count()
+        } else {
+            title.chars().count() + 1 + w.chars().count()
+        };
+        if next_len > 60 && !title.is_empty() {
+            break;
+        }
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        title.push_str(w);
+    }
+    if title.is_empty() {
+        "chat exchange".to_string()
+    } else {
+        title
+    }
+}
+
+fn clean_bullet(line: &str) -> String {
+    let mut t = line.trim();
+    // Strip markdown structure: headings, bullets, numbering, bold.
+    while let Some(rest) = t.strip_prefix('#') {
+        t = rest.trim_start();
+    }
+    for p in ["- ", "* ", "• "] {
+        if let Some(rest) = t.strip_prefix(p) {
+            t = rest;
+            break;
+        }
+    }
+    // Leading "1. " / "2) " numbering.
+    let digits: usize = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &t[digits..];
+        if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            t = r;
+        }
+    }
+    t.replace("**", "").replace("__", "")
+}
+
+fn is_structured(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('#')
+        || t.starts_with("- ")
+        || t.starts_with("* ")
+        || t.starts_with("•")
+        || (t.chars().take_while(|c| c.is_ascii_digit()).count() > 0
+            && (t.contains(". ") || t.contains(") ")))
+}
+
+/// Distill a reply into ≤5 short result bullets, preferring lines the
+/// model itself structured (headings/bullets/numbering).
+pub fn result_bullets(reply: &str) -> Vec<String> {
+    let mut candidates: Vec<(u8, usize, String)> = Vec::new();
+    let mut in_code = false;
+    for (order, raw) in reply.lines().enumerate() {
+        if raw.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let cleaned = single_line(&clean_bullet(raw), 160);
+        if cleaned.chars().count() < 12 {
+            continue;
+        }
+        let priority = if is_structured(raw) { 0 } else { 1 };
+        candidates.push((priority, order, cleaned));
+    }
+    candidates.sort_by_key(|(p, _, _)| *p); // stable: keeps reply order within priority
+    candidates.truncate(5);
+    candidates.sort_by_key(|(_, o, _)| *o);
+    let mut out: Vec<String> = candidates.into_iter().map(|(_, _, t)| t).collect();
+    if out.is_empty() {
+        let flat = single_line(reply, 200);
+        if !flat.is_empty() {
+            out.push(flat);
+        }
+    }
+    out
+}
+
+pub fn extract_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in text.split_whitespace() {
+        // Find the scheme inside the token (Markdown `[text](url)` tokens
+        // don't start with it), then cut at the first closing delimiter.
+        let Some(proto) = token.find("://") else {
+            continue;
+        };
+        let start = token[..proto]
+            .rfind(|c: char| !c.is_ascii_alphabetic())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let tok = token[start..]
+            .split([')', ']', '>', '"', '\'', '*', ',', ';'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ':']);
+        if (tok.starts_with("http://") || tok.starts_with("https://"))
+            && !out.iter().any(|x| x == tok)
+        {
+            out.push(tok.to_string());
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+const BUILD_HINTS: [&str; 10] = [
+    "cargo ",
+    "cargo test",
+    "cargo build",
+    "cargo clippy",
+    "cargo fmt",
+    "make ",
+    "cmake",
+    "npm ",
+    "pip install",
+    "brew install",
+];
+const ACTION_CMDS: [&str; 14] = [
+    "cargo ", "git ", "orcon ", "python3 ", "python ", "curl ", "ollama ", "brew ", "npm ",
+    "node ", "bun ", "chmod ", "mkdir", "cp ",
+];
+
+fn classify_line(cleaned: &str) -> Option<bool> {
+    // Some(true)=build, Some(false)=action, None=neither.
+    // Deliberately strict: the line must START with the command (after an
+    // optional `$`), so prose merely mentioning `cargo test` stays in the
+    // result bullets instead of duplicating into build entries.
+    let t = cleaned
+        .trim()
+        .strip_prefix('$')
+        .unwrap_or(cleaned.trim())
+        .trim();
+    let lower = t.to_lowercase();
+    if BUILD_HINTS.iter().any(|h| lower.starts_with(h)) {
+        Some(true)
+    } else if ACTION_CMDS.iter().any(|h| t.starts_with(h)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extract concrete actions + build info from chat text: shell-looking
+/// lines and backtick spans that look like commands/paths.
+pub fn extract_actions_builds(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut actions: Vec<String> = Vec::new();
+    let mut builds: Vec<String> = Vec::new();
+    let mut push = |is_build: bool, raw: &str| {
+        let stripped = raw.trim().strip_prefix('$').unwrap_or(raw.trim()).trim();
+        let cleaned = single_line(&stripped.replace("**", ""), 160);
+        if cleaned.chars().count() < 4 {
+            return;
+        }
+        let (list, other) = if is_build {
+            (&mut builds, &actions)
+        } else {
+            (&mut actions, &builds)
+        };
+        if !list.contains(&cleaned) && !other.contains(&cleaned) && list.len() < 5 {
+            list.push(cleaned);
+        }
+    };
+    for line in text.lines() {
+        if let Some(is_build) = classify_line(&clean_bullet(line)) {
+            // Re-clean from the raw line so paths keep their shape.
+            let cleaned = single_line(line.trim().trim_start_matches(['-', '*', '•']), 160);
+            if classify_line(&cleaned) == Some(is_build) {
+                push(is_build, &cleaned);
+            }
+        }
+    }
+    // Backtick spans that look like commands or paths.
+    let parts: Vec<&str> = text.split('`').collect();
+    for (i, span) in parts.iter().enumerate() {
+        if i % 2 == 1 {
+            let span = span.trim();
+            // Exclude bare flag spans like `--test-threads=1` (not actions).
+            let first_ok = span
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '~' | '.'));
+            let looks_like = first_ok
+                && (span.contains(' ')
+                    || span.contains('/')
+                    || span.ends_with(".rs")
+                    || span.ends_with(".toml")
+                    || span.ends_with(".md")
+                    || span.ends_with(".sh"));
+            if looks_like {
+                if let Some(is_build) = classify_line(span).or(Some(false)) {
+                    push(is_build, span);
+                }
+            }
+        }
+    }
+    (actions, builds)
+}
+
+/// Build a task draft from one chat exchange (deterministic, no extra
+/// LLM call): request + ≤5 result bullets + extracted actions/links/builds.
+pub fn distill_exchange(user: &str, reply: &str, model: &str, session: &str) -> TaskDraft {
+    let request = single_line(
+        user.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(""),
+        200,
+    );
+    let combined = format!("{user}\n{reply}");
+    let (actions, builds) = extract_actions_builds(&combined);
+    TaskDraft {
+        title: derive_title(&request),
+        request,
+        results: result_bullets(reply),
+        actions,
+        links: extract_links(&combined),
+        builds,
+        meta: format!("model {model} · session {session} · source chat"),
+    }
+}
+
+/// Parse tasks.md into entries.
+pub fn parse_tasks(text: &str) -> Vec<TaskEntry> {
+    let mut out: Vec<TaskEntry> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("## #") {
+            let (idx_s, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+            let idx: usize = idx_s.parse().unwrap_or(out.len() + 1);
+            let (ts, title) = tail.split_once(" — ").unwrap_or(("", tail));
+            out.push(TaskEntry {
+                idx,
+                ts: ts.to_string(),
+                title: title.to_string(),
+                request: String::new(),
+                results: Vec::new(),
+                actions: Vec::new(),
+                links: Vec::new(),
+                builds: Vec::new(),
+                meta: String::new(),
+            });
+            continue;
+        }
+        let Some(entry) = out.last_mut() else {
+            continue;
+        };
+        let Some(body) = line.trim().strip_prefix("- ") else {
+            continue;
+        };
+        let Some((key, val)) = body.split_once(": ") else {
+            continue;
+        };
+        match key {
+            "request" => entry.request = val.to_string(),
+            "result" => entry.results.push(val.to_string()),
+            "action" => entry.actions.push(val.to_string()),
+            "link" => entry.links.push(val.to_string()),
+            "build" => entry.builds.push(val.to_string()),
+            "meta" => entry.meta = val.to_string(),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Compact terminal rendering of one entry (full=false caps result bullets).
+pub fn render_task(e: &TaskEntry, full: bool) -> String {
+    let mut out = format!("#{} {} — {}\n", e.idx, e.ts, e.title);
+    if !e.request.is_empty() {
+        out.push_str(&format!("  request: {}\n", e.request));
+    }
+    let max_results = if full { e.results.len() } else { 3 };
+    for r in e.results.iter().take(max_results) {
+        out.push_str(&format!("  - {r}\n"));
+    }
+    if !full && e.results.len() > max_results {
+        out.push_str(&format!("  - …(+{} more)\n", e.results.len() - max_results));
+    }
+    for a in &e.actions {
+        out.push_str(&format!("  action: {a}\n"));
+    }
+    for l in &e.links {
+        out.push_str(&format!("  link: {l}\n"));
+    }
+    for b in &e.builds {
+        out.push_str(&format!("  build: {b}\n"));
+    }
+    if full && !e.meta.is_empty() {
+        out.push_str(&format!("  meta: {}\n", e.meta));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -347,10 +778,107 @@ mod tests {
         let hits2 = bank.recall(Some("orca"));
         assert!(hits2.iter().any(|h| h.source == "session:smoke"));
 
-        let (exists, facts, sess) = bank.status();
+        let (exists, facts, sess, task_count) = bank.status();
         assert!(exists);
         assert_eq!(facts, 3);
         assert_eq!(sess, 1);
+        assert_eq!(task_count, 0);
+        let _ = std::fs::remove_dir_all(bank.root.parent().unwrap());
+    }
+
+    #[test]
+    fn distill_exchange_bullets_links_builds() {
+        let user = "how long to reach the sun current tech satelite";
+        let reply = "Spacecraft take years. Key points:\n\
+                     ### Missions\n\
+                     1. **Parker Solar Probe:** first close approach after 7 years.\n\
+                     2. **Solar Orbiter:** imaging studies over several years.\n\
+                     - Realistic missions take **7-10 years** to reach the Sun vicinity.\n\
+                     Details at https://example.com/solar-missions for more.\n\
+                     To verify locally run `cargo test --manifest-path ~/orcon/Cargo.toml` and check docs/guide.md.";
+        let d = distill_exchange(user, reply, "qwen3:8b", "dashboard");
+        assert_eq!(d.title, "how long to reach the sun current tech satelite");
+        assert!(
+            d.results.len() >= 2 && d.results.len() <= 5,
+            "{:?}",
+            d.results
+        );
+        assert!(
+            d.results.iter().any(|r| r.contains("Parker Solar Probe")),
+            "{:?}",
+            d.results
+        );
+        assert!(d.results.iter().all(|r| r.len() <= 161), "{:?}", d.results);
+        assert_eq!(
+            d.links,
+            vec!["https://example.com/solar-missions".to_string()]
+        );
+        assert!(
+            d.builds.iter().any(|b| b.contains("cargo test")),
+            "builds: {:?}",
+            d.builds
+        );
+        assert!(d.meta.contains("qwen3:8b") && d.meta.contains("dashboard"));
+    }
+
+    #[test]
+    fn links_markdown_and_punctuation() {
+        let text = "see [docs](https://example.com/a) and https://example.com/b. Plus **https://example.com/c** done";
+        assert_eq!(
+            extract_links(text),
+            vec![
+                "https://example.com/a".to_string(),
+                "https://example.com/b".to_string(),
+                "https://example.com/c".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn task_append_parse_recall_round_trip() {
+        let bank = temp_bank("tasks");
+        let draft = TaskDraft {
+            title: "Reach the sun travel times".to_string(),
+            request: "how long to reach the sun".to_string(),
+            results: vec![
+                "Parker Solar Probe first close approach after 7 years".to_string(),
+                "Realistic missions take 7-10 years".to_string(),
+            ],
+            actions: vec!["orcon chat --session dashboard".to_string()],
+            links: vec!["https://example.com/sun".to_string()],
+            builds: vec!["cargo test --release".to_string()],
+            meta: "model qwen3:8b · session dashboard · source chat".to_string(),
+        };
+        let idx = bank.append_task(&draft).unwrap();
+        assert_eq!(idx, 1);
+        let idx2 = bank
+            .append_task(&TaskDraft {
+                title: "Second thing".to_string(),
+                request: "another request".to_string(),
+                results: vec!["done".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(idx2, 2);
+
+        let tasks = bank.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].title, "Reach the sun travel times");
+        assert_eq!(tasks[0].results.len(), 2);
+        assert_eq!(tasks[0].links, vec!["https://example.com/sun".to_string()]);
+        assert!(render_task(&tasks[0], true).contains("build: cargo test"));
+
+        // Recall searches task bullets, tagged by task.
+        let hits = bank.recall(Some("parker solar"));
+        assert!(
+            hits.iter().any(|h| h.source.starts_with("task:#1")),
+            "{hits:?}"
+        );
+        let hits2 = bank.recall(Some("example.com/sun"));
+        assert!(hits2.iter().any(|h| h.source.starts_with("task:#1")));
+
+        let (_e, _f, _s, task_count) = bank.status();
+        assert_eq!(task_count, 2);
         let _ = std::fs::remove_dir_all(bank.root.parent().unwrap());
     }
 }
